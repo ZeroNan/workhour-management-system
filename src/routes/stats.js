@@ -41,7 +41,8 @@ router.get('/project', requireRole('admin', 'pm'), wrap(async (req, res) => {
     if (selected.some(id => !visible.has(id))) throw err('FORBIDDEN', '无权查看所选项目统计');
   }
   const pid = selected ? null : (projectId ? Number(projectId) : null);
-  res.json(await projectStats(pid, String(month || ''), String(scope || 'all'), accessible, selected));
+  const workType = String(req.query.workType || '');
+  res.json(await projectStats(pid, String(month || ''), String(scope || 'all'), accessible, selected, workType));
 }));
 
 // 32. 管理员工时统计总览（工时统计页，仅 admin，只读聚合）
@@ -51,6 +52,7 @@ router.get('/admin/overview', requireRole('admin'), wrap(async (req, res) => {
     from: String(from || ''),
     to: String(to || ''),
     scope: scope === undefined || scope === null ? 'all' : String(scope),
+    workType: String(req.query.workType || ''),
   }));
 }));
 

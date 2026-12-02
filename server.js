@@ -8,6 +8,7 @@ import departmentRoutes from './src/routes/departments.js';
 import projectRoutes from './src/routes/projects.js';
 import userRoutes from './src/routes/users.js';
 import timesheetRoutes from './src/routes/timesheets.js';
+import workTypeRoutes from './src/routes/workTypes.js';
 import auditRoutes from './src/routes/audit.js';
 import statsRoutes from './src/routes/stats.js';
 import reportRoutes from './src/routes/reports.js';
@@ -25,6 +26,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/departments', departmentRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/users', requireAuth, userRoutes); // 整体需登录（GET 列表内部再校验 admin）
+app.use('/api/work-types', workTypeRoutes);
 app.use('/api/timesheets', timesheetRoutes);
 app.use('/api/audit', auditRoutes);
 app.use('/api/stats', statsRoutes);

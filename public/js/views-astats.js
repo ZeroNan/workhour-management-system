@@ -6,7 +6,7 @@
  * 加载失败时降级显示提示，KPI 与矩阵照常渲染（对齐 SheetJS 缺失降级 CSV 策略）。 */
 
 /* 已应用筛选（仅存已应用值；草稿值留在控件里，点查询才写入） */
-const astatsState = { from: '', to: '', scope: 'all' };
+const astatsState = { from: '', to: '', scope: 'all', workType: '' };
 
 /* 单位切换前的筛选草稿：切换单位会整页重渲染，先把未应用的输入暂存，渲染后回填，
  * 否则用户填了日期没点「查询」就去切单位，输入会被静默丢弃。 */
@@ -22,7 +22,7 @@ let astatsResizeHandler = null;
 
 /* 默认筛选：本年 1 月 1 日 ~ 今天（今天一律取服务端基准 state.today，勿用本地时钟） */
 function astatsDefaults() {
-  return { from: state.today.slice(0, 4) + '-01-01', to: state.today, scope: 'all' };
+  return { from: state.today.slice(0, 4) + '-01-01', to: state.today, scope: 'all', workType: '' };
 }
 
 async function renderAStats(main) {
@@ -45,7 +45,12 @@ async function renderAStats(main) {
   if (!f.to) f.to = def.to;
   if (f.scope !== 'all' && f.scope !== 'approved') f.scope = 'all';
 
-  const data = await api.get(`/api/stats/admin/overview?from=${f.from}&to=${f.to}&scope=${f.scope}`);
+  await loadWorkTypes();   // 吞异常，字典失败不阻塞统计渲染
+  const dictReady = workTypeDictReady();
+  // 字典不可用时等价「全部」：不追加 workType 条件
+  if (!dictReady && f.workType) f.workType = '';
+  const wtParam = f.workType ? `&workType=${encodeURIComponent(f.workType)}` : '';
+  const data = await api.get(`/api/stats/admin/overview?from=${f.from}&to=${f.to}&scope=${f.scope}${wtParam}`);
   if (seq !== astatsRenderSeq) return;   /* 期间又发起了新渲染：本次结果与 DOM 一并作废 */
   const noData = data.recordCount === 0;
   const scopeLabel = f.scope === 'approved' ? '仅已通过' : '全部状态';
@@ -54,7 +59,7 @@ async function renderAStats(main) {
   const unit = getUnit();
   const uLabel = unitText(unit);          /* 'h' | '人天' */
 
-  /* ---------- KPI 指标卡 ---------- */
+  /* ---------- KPI 指标卡（4 张，本次不新增） ---------- */
   const kpis = `
     <div class="kpi">
       <div class="k-label">总工时（所有项目 / 所有部门）</div>
@@ -111,6 +116,39 @@ async function renderAStats(main) {
       <div class="legend"><span>行 = 项目，列 = 部门，交叉值 = 该时间范围内该项目·该部门的工时合计（${uLabel}）；末行末列为合计；与上方两图同源数据</span></div>`;
   }
 
+  /* ---------- 按工时类型汇总表（静态卡片，位于 KPI 卡区与图表区之间；不新增 ECharts 图） ----------
+   * 「未分类」由后端 byType 独立成组一行；合计行与 KPI 总工时 / 记录数同源相等；
+   * 工时用 fmtUnit 随小时 / 人天换算，占比按同一单位计算（分子分母同倍换算，切换单位占比不变）。 */
+  const byTypeRows = Array.isArray(data.byType) ? data.byType : [];
+  const typeBodyRows = byTypeRows.length
+    ? byTypeRows.map(r => {
+        const pct = data.total > 0 ? (r.hours / data.total * 100).toFixed(1) : '0.0';
+        return `
+      <tr>
+        <td class="left">${esc(r.name)}${r.deprecated ? ' <span class="muted">（已停用）</span>' : ''}</td>
+        <td>${fmtUnit(r.hours, unit)}</td>
+        <td>${pct}%</td>
+        <td>${r.recordCount}</td>
+      </tr>`;
+      }).join('')
+    : '<tr><td colspan="4" class="muted">该时间范围内暂无工时数据</td></tr>';
+  const typeTableHTML = `
+    <div class="card">
+      <h3>按工时类型（${esc(uLabel)}）</h3>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th class="left">类型</th><th>工时</th><th>占比</th><th>记录数</th></tr></thead>
+        <tbody>${typeBodyRows}
+          <tr class="sumrow">
+            <td class="left">合计</td>
+            <td>${fmtUnit(data.total, unit)}</td>
+            <td>${data.total > 0 ? '100.0' : '0.0'}%</td>
+            <td>${data.recordCount}</td>
+          </tr>
+        </tbody>
+      </table></div>
+      <div class="legend"><span>「未分类」独立成行（含类型为空与引用不到字典行的记录）；合计与上方 KPI 总工时、记录数同源相等；工时随小时 / 人天切换换算，占比按同单位计算（切换单位不变）</span></div>
+    </div>`;
+
   main.innerHTML = `
     <div class="page-head">
       <h2>工时统计</h2>
@@ -131,6 +169,8 @@ async function renderAStats(main) {
             ${opt('all', '统计口径：全部状态', f.scope)}
             ${opt('approved', '统计口径：仅已通过', f.scope)}
           </select></div>
+        <div class="filter"><label>工时类型</label>
+          <select id="as-worktype" ${dictReady ? '' : 'disabled'}>${workTypeFilterOptions(f.workType)}</select></div>
         <div class="filter filter-export">
           <span class="hint" id="as-dirty"></span>
           <button class="btn btn-sm" id="as-reset" type="button">重置</button>
@@ -139,6 +179,7 @@ async function renderAStats(main) {
       </div>
     </div>
     <div class="kpi-grid">${kpis}</div>
+    ${typeTableHTML}
     <div class="chart-grid">
       <div class="chart-card">
         <h3>各部门总工时（${uLabel}）</h3>
@@ -161,6 +202,7 @@ async function renderAStats(main) {
     $('#as-from').value = d.from;
     $('#as-to').value = d.to;
     $('#as-scope').value = d.scope;
+    $('#as-worktype').value = d.workType;
     markDirty();
   }
   if (hasChart && !noData) {
@@ -182,7 +224,10 @@ function bindUnitToggle() {
     const next = btn.dataset.unit === 'd' ? 'd' : 'h';
     if (next === getUnit()) return;   /* 点当前单位：无动作，不重渲染 */
     setUnit(next);
-    astatsDraft = { from: $('#as-from').value, to: $('#as-to').value, scope: $('#as-scope').value };
+    astatsDraft = {
+      from: $('#as-from').value, to: $('#as-to').value,
+      scope: $('#as-scope').value, workType: $('#as-worktype').value,
+    };
     renderView();
   });
 }
@@ -192,14 +237,17 @@ function bindAStatsFilters(f) {
   const fromEl = $('#as-from');
   const toEl = $('#as-to');
   const scopeEl = $('#as-scope');
+  const workTypeEl = $('#as-worktype');
   const dirtyTip = $('#as-dirty');
 
-  const readDraft = () => ({ from: fromEl.value, to: toEl.value, scope: scopeEl.value });
-  const appliedKey = () => [f.from, f.to, f.scope].join('|');
-  const draftKey = d => [d.from, d.to, d.scope].join('|');
+  const readDraft = () => ({
+    from: fromEl.value, to: toEl.value, scope: scopeEl.value, workType: workTypeEl.value,
+  });
+  const appliedKey = () => [f.from, f.to, f.scope, f.workType].join('|');
+  const draftKey = d => [d.from, d.to, d.scope, d.workType].join('|');
   const markDirty = () => { dirtyTip.textContent = draftKey(readDraft()) === appliedKey() ? '' : '有未应用的修改'; };
 
-  [fromEl, toEl, scopeEl].forEach(el => {
+  [fromEl, toEl, scopeEl, workTypeEl].forEach(el => {
     el.addEventListener('change', markDirty);
     el.addEventListener('keydown', e => { if (e.key === 'Enter') $('#as-query').click(); });
   });
@@ -209,14 +257,14 @@ function bindAStatsFilters(f) {
     const d = readDraft();
     if (!d.from || !d.to) { toast('请完整选择开始与结束日期', 'error'); return; }
     if (d.from > d.to) { toast('开始日期不能晚于结束日期', 'error'); return; }
-    f.from = d.from; f.to = d.to; f.scope = d.scope;
+    f.from = d.from; f.to = d.to; f.scope = d.scope; f.workType = d.workType;
     astatsDraft = null;   /* 本次已显式应用，作废单位切换暂存的草稿，避免回填到新渲染 */
     renderView();
   };
-  /* 重置：恢复默认（本年 1 月 1 日 ~ 今天 + 全部状态）并立即查询 */
+  /* 重置：恢复默认（本年 1 月 1 日 ~ 今天 + 全部状态 + 全部类型）并立即查询 */
   $('#as-reset').onclick = () => {
     const def = astatsDefaults();
-    f.from = def.from; f.to = def.to; f.scope = def.scope;
+    f.from = def.from; f.to = def.to; f.scope = def.scope; f.workType = def.workType;
     astatsDraft = null;   /* 重置语义是丢弃一切未应用输入，包括单位切换前暂存的草稿 */
     renderView();
   };

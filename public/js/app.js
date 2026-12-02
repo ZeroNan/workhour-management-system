@@ -3,6 +3,7 @@
 /* 依赖（普通 script 顺序加载，全局命名空间）：util.js / ui.js / api.js / views-*.js */
 
 _onSessionExpired = () => {
+  clearWorkTypeCache();   // 会话失效即清字典缓存，避免跨账号复用
   toast('登录已过期，请重新登录', 'info');
   try { sessionStorage.setItem('wtms_last_view', state.view); } catch (e) {}
   state.user = null;
@@ -79,6 +80,7 @@ async function renderView() {
 
 async function logout() {
   closeModal();
+  clearWorkTypeCache();   // 登出即清字典缓存
   try { await api.post('/api/auth/logout'); } catch (e) { /* 会话可能已过期 */ }
   state.user = null;
   toast('已退出登录', 'info');
@@ -155,6 +157,7 @@ async function afterLogin(user) {
     sessionStorage.removeItem('wtms_last_view');
     if (last && NAV.some(n => n.view === last && n.roles.includes(user.role))) state.view = last;
   } catch (e) { /* 回跳失败则用默认视图 */ }
+  loadWorkTypes();   // fire-and-forget 预取字典（吞异常，不 await、不阻塞首屏）
   toast(`欢迎，${user.name}`);
   render();
   if (user.mustChangePassword) {
@@ -208,6 +211,8 @@ function openChangePassword(force = false) {
   } catch (e) {
     state.user = null; // 未登录 / 会话过期 → 登录页
   }
+  // 会话恢复成功后 fire-and-forget 预取字典（不 await）；未登录时不发请求，避免多一次 401 噪音
+  if (state.user) loadWorkTypes();
   render();
   setInterval(async () => {   // 每小时静默刷新 today（跨天校正）
     if (!state.user) return;

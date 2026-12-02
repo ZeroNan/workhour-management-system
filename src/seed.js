@@ -18,6 +18,8 @@ async function buildSeed() {
     VALUES (?,?,?,?,?,1,?)`);
   const insProject = db.prepare('INSERT INTO projects(name,owner_id,created_at) VALUES (?,?,?)');
   const insMember = db.prepare('INSERT INTO project_members(project_id,user_id) VALUES (?,?)');
+  // 显式列名 INSERT：新增可空列 work_type_id 不在列清单中 → 自动落 NULL（显示「未分类」），
+  // 不改写演示工时数值 / 状态，也不新增字典种子（字典由 init.sql / 迁移脚本负责）。
   const insTS = db.prepare(`INSERT INTO timesheets(user_id,dept_id,project_id,date,hours,content,status,submit_time,audit_time,auditor_id,audit_comment,created_at,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
 

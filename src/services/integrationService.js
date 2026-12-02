@@ -153,6 +153,8 @@ export async function syncWorkHours(apiKey, body, idempotencyKey) {
     }
 
     // 6) 入库（事务，状态 submitted）
+    // 说明：timesheets 新增可空列 work_type_id（DEFAULT NULL、无外键）；本路径是显式列名 INSERT，
+    //       不写入该列即自动落 NULL → 各列表 / 导出显示「未分类」，可被「未分类」筛出，集成契约不变。
     const now = nowStr();
     const insertTs = db.prepare(
       `INSERT INTO timesheets(user_id,dept_id,project_id,date,hours,content,status,submit_time,audit_time,auditor_id,audit_comment,created_at,updated_at)

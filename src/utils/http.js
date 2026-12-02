@@ -8,6 +8,7 @@ export const ERR = {
   REFERENCED: { status: 409, code: 'REFERENCED' },
   DAY_NOT_EDITABLE: { status: 409, code: 'DAY_NOT_EDITABLE' },
   VALIDATION_ERROR: { status: 400, code: 'VALIDATION_ERROR' },
+  INVALID_WORK_TYPE: { status: 400, code: 'INVALID_WORK_TYPE' },
   FUTURE_DATE: { status: 400, code: 'FUTURE_DATE' },
   HOURS_EXCEEDED: { status: 400, code: 'HOURS_EXCEEDED' },
   NOT_MEMBER: { status: 403, code: 'NOT_MEMBER' },

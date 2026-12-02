@@ -177,11 +177,28 @@ CREATE TABLE IF NOT EXISTS timesheets (
   auditor_id    INTEGER REFERENCES users(id),                  -- 审核人（P1-3 留痕）
   audit_comment TEXT NOT NULL DEFAULT '',                      -- 退回意见
   created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
+  updated_at    TEXT NOT NULL,
+  work_type_id  INTEGER NULL DEFAULT NULL       -- 工时类型字典引用：可空、无外键；空/悬空=未分类
 );
 CREATE INDEX IF NOT EXISTS idx_ts_user_date    ON timesheets(user_id, date);
 CREATE INDEX IF NOT EXISTS idx_ts_project_date ON timesheets(project_id, date);
 CREATE INDEX IF NOT EXISTS idx_ts_status       ON timesheets(status);
+CREATE INDEX IF NOT EXISTS idx_ts_work_type    ON timesheets(work_type_id);
+
+-- 工时类型字典（启用状态 / 排序 / 默认标记三类预留字段；默认项全局唯一）
+-- 权威 MySQL DDL 见 scripts/init.sql 与 scripts/migrate-worktype.sql；
+-- timesheets.work_type_id 不加任何外键，查询侧统一 LEFT JOIN work_types wt ON wt.id = t.work_type_id，
+-- 以 wt.id IS NULL 判定「未分类」（物理删除字典行后旧引用归入未分类，且不改写存量工时行）。
+CREATE TABLE IF NOT EXISTS work_types (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  code         TEXT NOT NULL UNIQUE,
+  name         TEXT NOT NULL,
+  sort_order   INTEGER NOT NULL DEFAULT 0,
+  is_default   INTEGER NOT NULL DEFAULT 0,
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
 
 -- 会话（自实现，token 随机 32 字节 hex）
 CREATE TABLE IF NOT EXISTS sessions (
@@ -278,21 +295,21 @@ scrypt$<N>$<r>$<p>$<saltHex>$<hashHex>
 
 | # | 方法 | 路径 | 入参 | 出参(200) | 权限 | 错误码 |
 |---|---|---|---|---|---|---|
-| 18 | GET | /api/timesheets | `?projectId&status&from&to&limit&offset` | 本人记录 `[{id,projectId,projectName,date,hours,content,status,submitTime,auditTime,auditComment}]`，按日期倒序；**响应始终为裸数组（分页开启亦不包 envelope）** | 已登录（自动限定本人） | 401；400 VALIDATION_ERROR（`limit` 非 1~1000 整数 / `offset` 非 ≥0 整数） |
-| 19 | GET | /api/timesheets/all | `?deptId&projectId&userId&from&to&status` | 全量记录（含 userName、deptName） | admin | 401/403 |
+| 18 | GET | /api/timesheets | `?projectId&status&from&to&limit&offset&workType` | 本人记录 `[{id,projectId,projectName,date,hours,content,status,submitTime,auditTime,auditComment,workTypeId,workTypeName,workTypeDisabled}]`，按日期倒序；**响应始终为裸数组（分页开启亦不包 envelope）**；`workType` 可选（`''`/不传=全部、数字串=字典 id、`__unclassified__`=未分类），默认「全部」不追加任何类型 WHERE | 已登录（自动限定本人） | 401；400 VALIDATION_ERROR（`limit`/`offset` 非法、`workType` 参数非法） |
+| 19 | GET | /api/timesheets/all | `?deptId&projectId&userId&from&to&status&workType` | 全量记录（含 userName、deptName），每条新增 `workTypeId`/`workTypeName`/`workTypeDisabled`；`workType` 语义同 18 | admin | 401/403；400 VALIDATION_ERROR（`workType` 参数非法） |
 | 20 | GET | /api/timesheets/day-summary | `?date=YYYY-MM-DD` | `{date, total, editable, future}`；editable=当日无记录或有任一非 approved 记录 | 已登录 | 401 |
-| 21 | POST | /api/timesheets | `{projectId, date, hours, content, submit?:bool}` | 201 `{record, dayTotal}`；submit=true 时直接落为 submitted | 已登录且为项目成员 | 401；403 NOT_MEMBER；**400 FUTURE_DATE（date > 服务器今天）**；400 VALIDATION_ERROR（hours≤0 或 >24、content 空、日期格式非法）；400 HOURS_EXCEEDED（当日合计 >24）；409 DAY_NOT_EDITABLE（当日已全部通过不可新增） |
-| 22 | PUT | /api/timesheets/:id | 同 21 | `{record, dayTotal}` | 本人（admin 不可代改，保持责任边界） | 404；**409 STATE_CONFLICT（status ∉ {draft, rejected}，如已被审核/他人并发修改）**；其余同 21 |
+| 21 | POST | /api/timesheets | `{projectId, date, hours, content, submit?:bool, workTypeId?: number\|null}` | 201 `{record, dayTotal}`（record 含 3 个类型字段）；submit=true 时直接落为 submitted。`workTypeId` 三态：未传 / 显式 `null` → 落 NULL（兼容旧客户端、冒烟脚本、WPS）；传非「当前启用字典项」的值 → 400 `INVALID_WORK_TYPE` 不落库 | 已登录且为项目成员 | 401；403 NOT_MEMBER；**400 FUTURE_DATE（date > 服务器今天）**；400 VALIDATION_ERROR（hours≤0 或 >24、content 空、日期格式非法）；400 HOURS_EXCEEDED（当日合计 >24）；409 DAY_NOT_EDITABLE（当日已全部通过不可新增）；**400 INVALID_WORK_TYPE**（类型非法，校验在六步链之后，原有报错顺序不变） |
+| 22 | PUT | /api/timesheets/:id | 同 21 | `{record, dayTotal}`（record 含 3 个类型字段）；`workTypeId` 三态：未传→保持 `old.work_type_id` 不动、传 `null`→写 NULL、传合法 id→写入、非法→400 `INVALID_WORK_TYPE` | 本人（admin 不可代改，保持责任边界） | 404；**409 STATE_CONFLICT（status ∉ {draft, rejected}，如已被审核/他人并发修改）**；其余同 21 |
 | 23 | DELETE | /api/timesheets/:id | — | 204 | 本人 | 404；409 STATE_CONFLICT（仅 draft/rejected 可删） |
 | 24 | POST | /api/timesheets/:id/submit | — | `{record}`；幂等：已 submitted → 200 直接返回 | 本人 | 404；409 STATE_CONFLICT（approved 状态） |
 
-> **分页（18 号接口，可选）**：`limit` 须为 1~1000 的整数、`offset` 须为 ≥0 的整数，非法值（0、>1000、小数、非数字、负数）返回 400 `VALIDATION_ERROR`。**不传即不分页**，行为与旧版完全一致（响应始终为裸数组，不包 envelope）；仅当 `limit > 0` 时以参数化占位符追加 ` LIMIT ? OFFSET ?`。权限不变：`requireAuth` 且 SQL 恒定 `t.user_id = ?` 强制本人，不接受 `userId` 等越权参数。前端「工时记录列表」导出按每批 500 条调用该接口分批拉取。
+> **分页（18 号接口，可选）**：`limit` 须为 1~1000 的整数、`offset` 须为 ≥0 的整数，非法值（0、>1000、小数、非数字、负数）返回 400 `VALIDATION_ERROR`。**不传即不分页**，行为与旧版完全一致（响应始终为裸数组，不包 envelope）；仅当 `limit > 0` 时以参数化占位符追加 ` LIMIT ? OFFSET ?`。权限不变：`requireAuth` 且 SQL 恒定 `t.user_id = ?` 强制本人，不接受 `userId` 等越权参数。前端「工时记录列表」导出按每批 500 条调用该接口分批拉取；`workType` 由 `myListQuery()` 统一产出，每批查询串同源。
 
 #### 月度视图
 
 | # | 方法 | 路径 | 入参 | 出参(200) | 权限 | 错误码 |
 |---|---|---|---|---|---|---|
-| 25 | GET | /api/timesheets/monthly | `?month=YYYY-MM` | `{month, today, projects:[{id,name}], records:[...含 projectName、status]}`。前端据 today 只渲染 ≤today 的列；date>today 的记录（历史脏数据）附带 `anomaly:true` 标记，前端置灰、不计合计 | 已登录 | 401；400 VALIDATION_ERROR（month 格式） |
+| 25 | GET | /api/timesheets/monthly | `?month=YYYY-MM` | `{month, today, projects:[{id,name}], records:[...含 projectName、status]}`；records 每条新增 3 个可选类型字段（月度视图 UI 不展示类型列，零展示变化）。前端据 today 只渲染 ≤today 的列；date>today 的记录（历史脏数据）附带 `anomaly:true` 标记，前端置灰、不计合计 | 已登录 | 401；400 VALIDATION_ERROR（month 格式） |
 
 #### 审核
 
@@ -307,9 +324,17 @@ scrypt$<N>$<r>$<p>$<saltHex>$<hashHex>
 
 | # | 方法 | 路径 | 入参 | 出参(200) | 权限 | 错误码 |
 |---|---|---|---|---|---|---|
-| 30 | GET | /api/stats/project | `?projectId&projectIds&month=YYYY-MM&scope=all\|approved` | `{projectId, projectName, month, today, scope, memberRows:[{userId,name,dept,cells:[],sum}], totals:[], grand, anomalies:[未来日期脏记录]}`。**矩阵计算排除 date>today 的记录**（P0-4②：不参与合计/导出），anomalies 单列供置灰展示 | admin / pm | 401/403（含 projectIds 越权）；400 VALIDATION_ERROR |
+| 30 | GET | /api/stats/project | `?projectId&projectIds&month=YYYY-MM&scope=all\|approved&workType` | `{projectId, projectName, month, today, scope, memberRows:[{userId,name,dept,cells:[],sum}], totals:[], grand, anomalies:[未来日期脏记录]}`（结构不变，仅数值按类型过滤）。**矩阵计算排除 date>today 的记录**（P0-4②：不参与合计/导出），anomalies 单列供置灰展示；`ownerIds` 不加类型条件、成员行口径不变 | admin / pm | 401/403（含 projectIds 越权）；400 VALIDATION_ERROR（`workType` 参数非法） |
 | 31 | GET | /api/export/project.xlsx | 同 30 | xlsx 文件流（`Content-Disposition: attachment; filename*=UTF-8''工时统计_2026-09.xlsx`，同源 statsService，复用 30 的查询） | admin | 同 30（**P1-1，后置任务 T20**） |
-| 32 | GET | /api/stats/admin/overview | `?from=YYYY-MM-DD&to=YYYY-MM-DD&scope=all\|approved` | `{from, to, scope, total, recordCount, projectCount, deptCount, userCount, byDept:[{name,hours}], byProject:[{name,hours}], matrix:{projects:[], depts:[], cells:[[]]}}`。byDept/byProject 与 matrix 行列均按工时降序；项目按 id 分组（同名不合并）、部门按 id 分组（无部门显示「未分组」）；scope=approved 仅统计已通过；date>today 异常记录不参与（与 30 同口径）；部门取工时记录部门快照（与 19 号「全部工时」列表同源） | admin | 401；403 FORBIDDEN（pm/dev）；400 VALIDATION_ERROR（from/to 缺失或格式非法、from>to、scope 非法） |
+| 32 | GET | /api/stats/admin/overview | `?from=YYYY-MM-DD&to=YYYY-MM-DD&scope=all\|approved&workType` | `{from, to, scope, total, recordCount, projectCount, deptCount, userCount, byDept:[{name,hours}], byProject:[{name,hours}], byType:[{typeId,name,hours,recordCount,deprecated}], matrix:{projects:[], depts:[], cells:[[]]}}`。`byType` 为新增分组，5 组查询共用同一 `fromClause` + `rangeParams` → ΣbyType.hours = total = ΣbyDept.hours = ΣbyProject.hours、ΣbyType.recordCount = recordCount；「未分类」独立成行（含空值与悬空引用），停用项按原名独立分组。byDept/byProject 与 matrix 行列均按工时降序；项目按 id 分组（同名不合并）、部门按 id 分组（无部门显示「未分组」）；scope=approved 仅统计已通过；date>today 异常记录不参与（与 30 同口径）；部门取工时记录部门快照（与 19 号「全部工时」列表同源） | admin | 401；403 FORBIDDEN（pm/dev）；400 VALIDATION_ERROR（from/to 缺失或格式非法、from>to、scope 非法、`workType` 参数非法） |
+
+#### 工时类型字典（只读）
+
+| # | 方法 | 路径 | 入参 | 出参(200) | 权限 | 错误码 |
+|---|---|---|---|---|---|---|
+| 33 | GET | /api/work-types | — | **裸数组** `[{id,code,name,sortOrder,isDefault,enabled,deprecated}]`；返回全部启用项 + 已停用但仍有 `timesheets` 记录引用且标注 `deprecated=true` 的项，排序 `enabled DESC, sort_order, id`。前端由 `util.js` 的 `loadWorkTypes()` 登录后预取一次并内存缓存，失败不硬编码兜底 | 已登录（dev/pm/admin 填报与筛选均用） | 401；500 INTERNAL（字典表不存在＝未执行迁移，由 DBA 排查） |
+
+> **类型口径（18/19/21/22/25/30/32/33 通用）**：查询参数统一 `workType`（`''`/不传＝全部＝恒等筛选、不追加任何类型 WHERE；正整数串＝字典 id；`__unclassified__`＝未分类）；写入字段统一 `workTypeId`（number|null），哨兵与名称字符串不可写入。所有涉及类型的 SQL 统一 `LEFT JOIN work_types wt ON wt.id = t.work_type_id`，取 `wt.name AS work_type_name` / `wt.enabled AS work_type_enabled`；未分类判定 `t.work_type_id IS NULL OR wt.id IS NULL`，具体类型筛选带 `AND wt.id IS NOT NULL` 排除悬空引用，不加 `wt.enabled` 条件（停用项仍可筛）。POST 未传/传 null 落 NULL；PUT 未传保持原值、传 null 写 NULL；传非启用字典项值 → 400 `INVALID_WORK_TYPE` 不落库。状态流转、WPS sync、seed、审核列表均不改写类型。
 
 **30 号接口：项目多选（`projectIds`）**
 
@@ -498,7 +523,9 @@ sequenceDiagram
 
 `details` 可选。错误码全集（src/utils/http.js 常量，前后端共用语义）：
 
-`UNAUTHORIZED(401)` `FORBIDDEN(403)` `SELF_AUDIT_FORBIDDEN(403)` `NOT_FOUND(404)` `STATE_CONFLICT(409)` `REFERENCED(409)` `DAY_NOT_EDITABLE(409)` `VALIDATION_ERROR(400)` `FUTURE_DATE(400)` `HOURS_EXCEEDED(400)` `NOT_MEMBER(403)` `DUPLICATE_NAME(400)` `DUPLICATE_USERNAME(400)` `WEAK_PASSWORD(400)` `WRONG_OLD_PASSWORD(400)` `COMMENT_REQUIRED(400)` `INVALID_CREDENTIALS(401)` `ACCOUNT_LOCKED(423)` `INTERNAL(500)`
+`UNAUTHORIZED(401)` `FORBIDDEN(403)` `SELF_AUDIT_FORBIDDEN(403)` `NOT_FOUND(404)` `STATE_CONFLICT(409)` `REFERENCED(409)` `DAY_NOT_EDITABLE(409)` `VALIDATION_ERROR(400)` `FUTURE_DATE(400)` `HOURS_EXCEEDED(400)` `NOT_MEMBER(403)` `DUPLICATE_NAME(400)` `DUPLICATE_USERNAME(400)` `WEAK_PASSWORD(400)` `WRONG_OLD_PASSWORD(400)` `COMMENT_REQUIRED(400)` `INVALID_CREDENTIALS(401)` `ACCOUNT_LOCKED(423)` `INVALID_WORK_TYPE(400)` `INTERNAL(500)`
+
+> `INVALID_WORK_TYPE(400)`：POST / PUT `/api/timesheets` 的 `workTypeId` 传入非「当前启用字典项」的值（含停用值、空串、`__unclassified__`、任意字符串、不存在的 id）时返回，记录不落库；`err()` 为 fail-fast，该码必须注册在 `src/utils/http.js` 的 `ERR` 表中，否则构造期抛错被兜成 500。查询参数 `workType` 非法复用 `VALIDATION_ERROR(400)`。
 
 ### 7.2 日期与时间约定
 

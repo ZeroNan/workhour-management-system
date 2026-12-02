@@ -288,10 +288,14 @@ function openUserForm(u, departments) {
 }
 
 /* ---------- 全部工时信息 ---------- */
-const allTSFilters = { dept:'', project:'', user:'', from:'', to:'', status:'' };
+const allTSFilters = { dept:'', project:'', user:'', from:'', to:'', status:'', workType:'' };
 
 async function renderAllTS(main) {
   const f = allTSFilters;
+  await loadWorkTypes();   // 吞异常，字典失败不阻塞列表渲染
+  const dictReady = workTypeDictReady();
+  // 字典不可用时等价「全部」：不追加 workType 条件，避免 disabled 占位与实际筛选不一致
+  if (!dictReady && f.workType) f.workType = '';
   const [departments, projects, users] = await Promise.all([
     api.get('/api/departments'), api.get('/api/projects'), api.get('/api/users')]);
   const qs = new URLSearchParams();
@@ -301,6 +305,7 @@ async function renderAllTS(main) {
   if (f.from) qs.set('from', f.from);
   if (f.to) qs.set('to', f.to);
   if (f.status) qs.set('status', f.status);
+  if (f.workType) qs.set('workType', f.workType);   // 空串不追加 → 默认「全部」不加任何类型 WHERE
   const list = await api.get('/api/timesheets/all' + (qs.toString() ? '?' + qs : ''));
 
   const rows = list.map(t => `
@@ -310,6 +315,7 @@ async function renderAllTS(main) {
       <td class="left">${esc(t.projectName)}</td>
       <td>${t.date}${t.anomaly ? ' <span class="badge b-rej">异常</span>' : ''}</td>
       <td>${fmtH(t.hours)}</td>
+      <td>${esc(t.workTypeName || '未分类')}</td>
       <td class="left td-content" title="${esc(t.content)}">${esc(t.content)}</td>
       <td>${badge(t.status)}</td>
       <td>${t.submitTime || '—'}</td>
@@ -333,11 +339,13 @@ async function renderAllTS(main) {
         <div class="filter"><label>日期从</label><input type="date" id="al-from" value="${f.from}"></div>
         <div class="filter"><label>至</label><input type="date" id="al-to" value="${f.to}"></div>
         <div class="filter"><label>状态</label><select id="al-status">${statusOpts}</select></div>
+        <div class="filter"><label>工时类型</label>
+          <select id="al-worktype" ${dictReady ? '' : 'disabled'}>${workTypeFilterOptions(f.workType)}</select></div>
       </div>
       ${list.length ? `
       <div class="tbl-wrap"><table class="tbl">
         <thead><tr>
-          <th>姓名</th><th>部门</th><th class="left">项目</th><th>日期</th><th>工时(h)</th>
+          <th>姓名</th><th>部门</th><th class="left">项目</th><th>日期</th><th>工时(h)</th><th>类型</th>
           <th class="left">工作内容</th><th>状态</th><th>提交时间</th><th>审核时间</th><th class="left">退回意见</th>
         </tr></thead>
         <tbody>${rows}</tbody>
@@ -350,13 +358,15 @@ async function renderAllTS(main) {
   bindFilter('al-from', f, 'from');
   bindFilter('al-to', f, 'to');
   bindFilter('al-status', f, 'status');
+  bindFilter('al-worktype', f, 'workType');
 
-  makeTableResizable(main.querySelector('.tbl'), 'admin-list');
+  // 裁决 D：插入「类型」列后列宽按列索引记忆会串列，键升级为 -v2
+  makeTableResizable(main.querySelector('.tbl'), 'admin-list-v2');
 }
 
 /* ---------- 按项目统计 + Excel 导出 ---------- */
 /* projects: 选中的项目 id 数组；空数组 = 全部可见项目（聚合） */
-const statsState = { projects: [], month: '', scope: 'all' };
+const statsState = { projects: [], month: '', scope: 'all', workType: '' };
 
 async function renderStats(main) {
   const me = state.user;
@@ -365,6 +375,10 @@ async function renderStats(main) {
   const projects = me.role === 'admin' ? allProjects : allProjects.filter(p => p.ownerId === me.id);
   if (!projects.length) { main.innerHTML = empty(me.role === 'admin' ? '暂无项目数据，请先在「基础数据管理」中添加项目' : '您当前没有负责的项目'); return; }
   const f = statsState;
+  await loadWorkTypes();   // 吞异常，字典失败不阻塞统计渲染
+  const dictReady = workTypeDictReady();
+  // 字典不可用时等价「全部」：不追加 workType 条件
+  if (!dictReady && f.workType) f.workType = '';
   /* 兼容旧的单值 project：迁移进数组后删除（空串等残留属性同样清理） */
   if (f.project !== undefined) {
     const legacy = Number(f.project);
@@ -378,7 +392,8 @@ async function renderStats(main) {
   /* 未选择或全选 → 省略 projectIds，由后端按全部可见项目聚合 */
   const subset = f.projects.length > 0 && f.projects.length < projects.length;
   const projParam = subset ? `&projectIds=${f.projects.join(',')}` : '';
-  const sd = await api.get(`/api/stats/project?month=${ym}&scope=${f.scope}${projParam}`);
+  const wtParam = f.workType ? `&workType=${encodeURIComponent(f.workType)}` : '';
+  const sd = await api.get(`/api/stats/project?month=${ym}&scope=${f.scope}${projParam}${wtParam}`);
 
   const days = [];
   for (let d = 1; d <= daysInMonth(ym); d++) days.push(`${ym}-${pad(d)}`);
@@ -420,6 +435,8 @@ async function renderStats(main) {
             ${opt('all', '统计口径：全部状态', f.scope)}
             ${opt('approved', '统计口径：仅已通过', f.scope)}
           </select></div>
+        <div class="filter"><label>工时类型</label>
+          <select id="st-worktype" ${dictReady ? '' : 'disabled'}>${workTypeFilterOptions(f.workType)}</select></div>
         <div class="filter filter-export">
           <span class="hint" id="st-dirty"></span>
           <button class="btn btn-sm" id="st-reset" type="button">重置</button>
@@ -448,19 +465,21 @@ async function renderStats(main) {
   const projBoxes = Array.from(projBox.querySelectorAll('input[type="checkbox"]')).filter(c => c !== allBox);
   const mi = $('#st-month');
   const sc = $('#st-scope');
+  const wc = $('#st-worktype');
   const dirtyTip = $('#st-dirty');
 
   const readDraft = () => ({
     projects: allBox.checked ? [] : projBoxes.filter(c => c.checked).map(c => Number(c.value)),
     month: mi.value || curYM(),
-    scope: sc.value
+    scope: sc.value,
+    workType: wc.value,
   });
   /* 勾满全部具体项目与「全部项目」等价：后端都会省略 projectIds */
   const draftKey = d => {
     const ids = d.projects.map(Number).sort((a, b) => a - b);
-    return [(ids.length === projects.length ? '' : ids.join(',')), d.month, d.scope].join('|');
+    return [(ids.length === projects.length ? '' : ids.join(',')), d.month, d.scope, d.workType].join('|');
   };
-  const appliedKey = () => draftKey({ projects: f.projects, month: ym, scope: f.scope });
+  const appliedKey = () => draftKey({ projects: f.projects, month: ym, scope: f.scope, workType: f.workType });
   const markDirty = () => {
     dirtyTip.textContent = draftKey(readDraft()) === appliedKey() ? '' : '有未应用的修改';
   };
@@ -475,7 +494,7 @@ async function renderStats(main) {
     else if (!projBoxes.some(x => x.checked)) allBox.checked = true; /* 取消最后一个具体项目 → 回到全部项目 */
     markDirty();
   }));
-  [mi, sc].forEach(el => {
+  [mi, sc, wc].forEach(el => {
     el.addEventListener('change', markDirty);
     el.addEventListener('keydown', e => { if (e.key === 'Enter') $('#st-query').click(); });
   });
@@ -486,26 +505,29 @@ async function renderStats(main) {
     f.projects = d.projects;
     f.month = d.month;
     f.scope = d.scope;
+    f.workType = d.workType;
     renderView();
   };
   $('#st-reset').onclick = () => {
-    f.projects = []; f.month = ''; f.scope = 'all';
+    f.projects = []; f.month = ''; f.scope = 'all'; f.workType = '';
     renderView();
   };
   $('#st-export').onclick = () => {
     /* 导出用当前表格数据（已应用筛选），未点查询的修改不生效 */
     if (dirtyTip.textContent) toast('导出基于当前表格（已应用筛选），未应用的修改不会生效', 'info');
-    exportStats(sd, days, ym);
+    // 口径标注列取「已应用」类型值，不取草稿控件值
+    exportStats(sd, days, ym, workTypeFilterLabel(f.workType));
   };
 }
 
 /* 导出：本地 vendor SheetJS（数据来自统计 API 同源）；SheetJS 不可用时降级 CSV（BOM 头） */
-function exportStats(sd, days, ym) {
-  const header = ['姓名'].concat(
+function exportStats(sd, days, ym, workTypeLabel) {
+  // 「类型」为口径标注列（第 2 列）：所有成员行与「全员合计」行填同一个已应用口径文案
+  const header = ['姓名', '类型'].concat(
     days.map(dt => `${dt.slice(5).replace('-', '/')} ${weekdayOf(dt)}${isWeekend(dt) ? '（休）' : ''}`)
   ).concat(['合计']);
-  const rows = sd.memberRows.map(r => [r.name].concat(r.cells.map(h => h || '')).concat([r.sum]));
-  const matrix = [header].concat(rows, [['全员合计'].concat(sd.totals.map(h => h || '')).concat([sd.grand])]);
+  const rows = sd.memberRows.map(r => [r.name, workTypeLabel].concat(r.cells.map(h => h || '')).concat([r.sum]));
+  const matrix = [header].concat(rows, [['全员合计', workTypeLabel].concat(sd.totals.map(h => h || '')).concat([sd.grand])]);
   const fname = `项目统计_${sd.projectName}_${ym}`;
 
   if (typeof XLSX !== 'undefined') {

@@ -50,6 +50,120 @@ function fmtUnit(hours, unit) {
 }
 /** 单位后缀：'h' | '人天'（用于 KPI 小字、图表标题、表头） */
 const unitText = unit => UNIT_TEXT[unit || getUnit()] || 'h';
+
+/* ---------- 工时类型字典：全局缓存与下拉 helper ----------
+ * 放在 util.js（index.html 首个加载的 js），不新增 js 文件 → index.html 零改动。
+ * 缓存只存内存、不落 localStorage：字典由 DBA 低频维护，刷新页面 / 重新登录即取最新。
+ * loadWorkTypes 吞掉所有异常并返回 null，绝不 throw —— 否则会冒泡到 app.js 的
+ * renderView try/catch 导致整页白屏；依赖字典的区域自行显示可见错误并禁用提交入口。 */
+const WORK_TYPE_UNCLASSIFIED = '__unclassified__';
+const WORK_TYPE_UNCLASSIFIED_LABEL = '未分类';
+let workTypeDict = null;          // null = 未加载 / 加载失败；Array = 加载成功（可能是空数组）
+let workTypeDictError = null;     // 最近一次失败的错误对象，供页面显示可见提示
+let workTypeDictPromise = null;   // 并发去重：同一时刻只发一个字典请求
+
+/** 字典是否可用：供页面决定下拉 disabled、可见错误、是否追加 workType 查询条件。 */
+function workTypeDictReady() { return Array.isArray(workTypeDict); }
+
+/**
+ * 加载（或复用）字典；★吞异常，失败返回 null，绝不 throw★。
+ * 命中缓存不发请求；并发调用复用同一个 Promise；force=true 强制重新拉取。
+ * @param {boolean} [force]
+ * @returns {Promise<Array|null>}
+ */
+async function loadWorkTypes(force = false) {
+  if (workTypeDict && !force) return workTypeDict;
+  if (workTypeDictPromise) return workTypeDictPromise;
+  workTypeDictPromise = api.get('/api/work-types')
+    .then(items => {
+      workTypeDict = Array.isArray(items) ? items : [];
+      workTypeDictError = null;
+      return workTypeDict;
+    })
+    .catch(e => {
+      workTypeDict = null;
+      workTypeDictError = e;
+      return null;
+    })
+    .finally(() => { workTypeDictPromise = null; });
+  return workTypeDictPromise;
+}
+
+/** 会话过期 / 登出时清空字典缓存，避免跨账号复用旧字典。 */
+function clearWorkTypeCache() {
+  workTypeDict = null;
+  workTypeDictError = null;
+  workTypeDictPromise = null;
+}
+
+/** 字典项按「启用优先 → sortOrder → id」排序，返回副本（不改动缓存数组）。 */
+function workTypeSortedDict() {
+  const items = Array.isArray(workTypeDict) ? workTypeDict.slice() : [];
+  return items.sort((a, b) => {
+    const ea = a.enabled === false ? 1 : 0;
+    const eb = b.enabled === false ? 1 : 0;
+    return ea - eb
+      || (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0)
+      || (Number(a.id) || 0) - (Number(b.id) || 0);
+  });
+}
+
+/**
+ * 4 处筛选下拉（U3/U4/U5/U6）的 option 串：
+ * 全部(value '') → 字典项（停用置后并标注「已停用」）→ 未分类（固定最后）。
+ * 字典加载失败时返回 disabled 占位，不静默渲染空下拉、不硬编码三项。
+ * @param {string} selected 已应用的 workType 值
+ * @returns {string} <option> HTML
+ */
+function workTypeFilterOptions(selected) {
+  if (!workTypeDictReady()) {
+    return `<option value="" selected disabled>字典加载失败</option>`;
+  }
+  const parts = [`<option value="" ${String(selected) === '' ? 'selected' : ''}>全部</option>`];
+  workTypeSortedDict().forEach(w => {
+    const label = w.enabled === false ? `${w.name}（已停用）` : w.name;
+    parts.push(opt(w.id, label, selected));
+  });
+  parts.push(opt(WORK_TYPE_UNCLASSIFIED, WORK_TYPE_UNCLASSIFIED_LABEL, selected));
+  return parts.join('');
+}
+
+/**
+ * 新增表单（U1）/ 编辑弹窗（U2）的 option 串：仅启用项，不含「全部」「未分类」。
+ * keepUnclassified=true 时额外首项「未分类（保持原值）」value ''（提交映射为 workTypeId:null）。
+ * 字典加载失败时返回 disabled 占位。
+ * @param {string} selected 当前选中值（字典 id 字符串或 ''）
+ * @param {{keepUnclassified?: boolean}} [opts]
+ * @returns {string} <option> HTML
+ */
+function workTypeFormOptions(selected, opts) {
+  const keepUnclassified = !!(opts && opts.keepUnclassified);
+  if (!workTypeDictReady()) {
+    return `<option value="" selected disabled>字典加载失败</option>`;
+  }
+  const parts = [];
+  if (keepUnclassified) parts.push(opt('', '未分类（保持原值）', selected));
+  workTypeSortedDict().filter(w => w.enabled !== false).forEach(w => parts.push(opt(w.id, w.name, selected)));
+  return parts.join('');
+}
+
+/**
+ * 已应用类型值 → 展示文案（项目统计导出「类型」列、汇总表标题等）。
+ * ''→「全部」；哨兵→「未分类」；id→字典名（停用项附「已停用」）；缓存缺失时回退「全部」。
+ * @param {string} value
+ * @returns {string}
+ */
+function workTypeFilterLabel(value) {
+  const v = value == null ? '' : String(value);
+  if (v === '') return '全部';
+  if (v === WORK_TYPE_UNCLASSIFIED) return WORK_TYPE_UNCLASSIFIED_LABEL;
+  const item = workTypeDictReady()
+    ? workTypeDict.find(w => String(w.id) === v)
+    : null;
+  if (!item) return '全部';
+  return item.enabled === false ? `${item.name}（已停用）` : item.name;
+}
+
 const empty = msg => `<div class="card"><div class="empty">${esc(msg)}</div></div>`;
 const opt = (v, l, sel) => `<option value="${esc(v)}" ${String(sel) === String(v) ? 'selected' : ''}>${esc(l)}</option>`;
 

@@ -98,6 +98,8 @@ Idempotency-Key: 1f3c9a2e-7b6d-4e21-9c5a-0b8d2f4e6c10
 
 > *每条记录需至少提供 `employeeNo` 或 `username` 之一，用于在本系统定位员工（员工须已存在于本系统）。
 
+**工时类型（worktype）补充说明（不改对接契约）**：`timesheets` 表新增可空列 `work_type_id`（`INT NULL DEFAULT NULL`，存工时类型字典 id、无外键）。本同步接口**不新增字段、不新增必填项**，请求体 / 响应结构、API Key 鉴权、限流、幂等重放与审计日志行为全部不变；入库语句为显式列名 `INSERT`，不写入该列即自动落 `NULL`。这类记录在「我的工时」「全部工时信息」及两类导出中显示「**未分类**」，可被「未分类」筛选单独筛出，在「全部」下正常参与统计与导出，历史数据不回填。存量库升级须先执行 `scripts/migrate-worktype.sql`（全新部署的 `init.sql` / `init-workhour.sql` 已含该列，无需再执行迁移）。
+
 ### 3.3 成功响应（首次写入）
 ```json
 HTTP/1.1 201 Created

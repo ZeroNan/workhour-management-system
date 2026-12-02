@@ -11,6 +11,7 @@
 -- 说明：演示账号初始密码统一为 12345678，且 must_change_password=1（首次登录需改密）。
 -- 演示密码哈希采用与后端一致的 scrypt 算法预生成，保证可直接登录。
 -- 重复执行会先 DROP 已有表再重建（会清空数据），如需保留数据请勿重复执行。
+-- 存量库升级请使用幂等迁移 scripts/migrate-worktype.sql（备份 → 迁移 → 验证 → 再发布代码）。
 -- ============================================================
 
 USE workhour;
@@ -23,7 +24,8 @@ SET @d2 = DATE_SUB(CURDATE(), INTERVAL 1 DAY);
 SET @d3 = CURDATE();
 
 -- ========================= 表结构 =========================
--- 删除顺序：先子表后父表，避免外键约束报错
+-- 删除顺序：先子表后父表，避免外键约束报错（work_types 无外键，顺序自由）
+DROP TABLE IF EXISTS work_types;
 DROP TABLE IF EXISTS timesheets;
 DROP TABLE IF EXISTS project_members;
 DROP TABLE IF EXISTS sessions;
@@ -31,6 +33,22 @@ DROP TABLE IF EXISTS projects;
 DROP TABLE IF EXISTS users;
 DROP TABLE IF EXISTS departments;
 DROP TABLE IF EXISTS app_meta;
+
+-- 工时类型字典（启用状态 / 排序 / 默认标记三类预留字段；默认项全局唯一）
+CREATE TABLE work_types (
+  id           INT PRIMARY KEY AUTO_INCREMENT,
+  code         VARCHAR(50) NOT NULL UNIQUE,
+  name         VARCHAR(50) NOT NULL,
+  sort_order   INT         NOT NULL DEFAULT 0,
+  is_default   TINYINT     NOT NULL DEFAULT 0,
+  enabled      TINYINT     NOT NULL DEFAULT 1,
+  created_at   VARCHAR(32) NOT NULL,
+  updated_at   VARCHAR(32) NOT NULL,
+  default_flag TINYINT GENERATED ALWAYS AS (CASE WHEN is_default = 1 THEN 1 ELSE NULL END) STORED,
+  UNIQUE KEY uq_work_types_default (default_flag),
+  CONSTRAINT chk_wt_default CHECK (is_default IN (0,1)),
+  CONSTRAINT chk_wt_enabled CHECK (enabled IN (0,1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 CREATE TABLE departments (
   id   INT PRIMARY KEY AUTO_INCREMENT,
@@ -76,6 +94,7 @@ CREATE TABLE timesheets (
   project_id    INT NOT NULL,
   `date`        VARCHAR(10) NOT NULL,
   hours         DECIMAL(5,2) NOT NULL,
+  work_type_id  INT NULL DEFAULT NULL,          -- 记录级字典引用：可空、默认 NULL、无外键
   content       TEXT NOT NULL,
   status        VARCHAR(20) NOT NULL DEFAULT 'draft',
   submit_time   VARCHAR(32),
@@ -109,6 +128,7 @@ CREATE TABLE app_meta (
 CREATE INDEX idx_ts_user_date    ON timesheets(user_id, `date`);
 CREATE INDEX idx_ts_project_date ON timesheets(project_id, `date`);
 CREATE INDEX idx_ts_status       ON timesheets(status);
+CREATE INDEX idx_ts_work_type    ON timesheets(work_type_id);
 CREATE INDEX idx_sessions_expires ON sessions(expires_at);
 
 -- ========================= 基础数据 =========================
@@ -117,6 +137,12 @@ INSERT INTO departments (id, name) VALUES
   (1, '研发一部'),
   (2, '研发二部'),
   (3, '测试部');
+
+-- 工时类型字典（研发为默认项；可空列不回填历史数据，存量记录显示「未分类」）
+INSERT INTO work_types (id, code, name, sort_order, is_default, enabled, created_at, updated_at) VALUES
+  (1, 'dev',  '研发', 1, 1, 1, '2026-12-01 00:00:00', '2026-12-01 00:00:00'),
+  (2, 'ops',  '运维', 2, 0, 1, '2026-12-01 00:00:00', '2026-12-01 00:00:00'),
+  (3, 'mgmt', '管理', 3, 0, 1, '2026-12-01 00:00:00', '2026-12-01 00:00:00');
 
 -- 账号（演示密码统一 12345678；密码哈希为 scrypt 预生成值，与后端算法一致）
 -- must_change_password=1：首次登录强制改密

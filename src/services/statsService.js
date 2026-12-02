@@ -4,6 +4,10 @@
 import db from '../db.js';
 import { err } from '../utils/http.js';
 import { serverToday, isValidMonthStr } from '../utils/date.js';
+import { buildWorkTypeFilter, UNCLASSIFIED_LABEL } from './workTypeService.js';
+
+/** 「未分类」SQL 字符串字面量：由 UNCLASSIFIED_LABEL 单一事实源生成，避免各处硬编码。 */
+const UNCLASSIFIED_LABEL_SQL = "'" + UNCLASSIFIED_LABEL.replace(/'/g, "''") + "'";
 
 /**
  * 按项目统计矩阵
@@ -12,10 +16,11 @@ import { serverToday, isValidMonthStr } from '../utils/date.js';
  * @param {'all'|'approved'} scope
  * @param {number[]} [accessibleProjectIds] 当前用户可见的项目 id 列表
  * @param {number[]} [selectedProjectIds] 多选项目 id（已由路由校验权限）；非空时以它为准
+ * @param {string} [workType] 类型筛选：''=全部（不加任何类型条件）/ 正整数串 / '__unclassified__'
  */
 // projectId: number | null（null = 聚合 accessibleProjectIds 范围内的全部项目，或 selectedProjectIds 指定的子集）
 // accessibleProjectIds: 当前用户可见的项目 id 列表（admin 全量 / pm 仅自己负责）
-export async function projectStats(projectId, month, scope, accessibleProjectIds, selectedProjectIds) {
+export async function projectStats(projectId, month, scope, accessibleProjectIds, selectedProjectIds, workType = '') {
   if (projectId != null) {
     if (!Number.isInteger(Number(projectId))) throw err('VALIDATION_ERROR', 'projectId 非法');
     if (accessibleProjectIds && !accessibleProjectIds.includes(Number(projectId))) {
@@ -59,26 +64,35 @@ export async function projectStats(projectId, month, scope, accessibleProjectIds
 
   const placeholders = pids.map(() => '?').join(',');
 
+  // 类型筛选片段：默认「全部」时 sql=''、params=[]，不加任何类型 WHERE（WT-19 底线）。
+  // 具体类型 / 未分类时追加参数，参数顺序必须排在项目 / 月份 / today 之后。
+  const typeFilter = await buildWorkTypeFilter(workType);
+  const typeSql = typeFilter.sql;
+  const typeParams = typeFilter.params;
+
   // 项目负责人并集（全路径统一口径）：统计范围（单项目 / projectIds 子集 / 全部可见项目）内
   // projects.owner_id 的并集。负责人即便无工时、又不在 project_members，也必须出现在成员行，
   // 否则「只勾某项目显示其负责人、勾全部项目负责人反而消失」这类反直觉行为会出现。
+  // 注意：此处**不加类型条件**，保持无条件按 pids 执行（成员行口径不回退）。
   const ownerIds = [...new Set((await db.prepare(
     `SELECT DISTINCT owner_id FROM projects WHERE id IN (${placeholders}) AND owner_id IS NOT NULL`).all(...pids)
   ).map(r => Number(r.owner_id)).filter(id => Number.isInteger(id)))];
 
-  // 未来日期记录 → anomalies（不参与合计/导出）
+  // 未来日期记录 → anomalies（不参与合计/导出）；类型筛选与既有条件层层叠加
   const anomalies = await db.prepare(`
     SELECT t.id, t.date, t.hours, t.status, u.name AS userName
     FROM timesheets t JOIN users u ON u.id = t.user_id
-    WHERE t.project_id IN (${placeholders}) AND t.date LIKE ? AND t.date > ?
-    ORDER BY t.date`).all(...pids, `${month}-%`, today);
+    LEFT JOIN work_types wt ON wt.id = t.work_type_id
+    WHERE t.project_id IN (${placeholders}) AND t.date LIKE ? AND t.date > ?${typeSql}
+    ORDER BY t.date`).all(...pids, `${month}-%`, today, ...typeParams);
 
   // 矩阵数据：date <= today 才参与
   const statusCond = scope === 'approved' ? "AND t.status = 'approved'" : '';
   const rows = await db.prepare(`
     SELECT t.user_id, t.date, t.hours FROM timesheets t
-    WHERE t.project_id IN (${placeholders}) AND t.date LIKE ? AND t.date <= ? ${statusCond}
-  `).all(...pids, `${month}-%`, today);
+    LEFT JOIN work_types wt ON wt.id = t.work_type_id
+    WHERE t.project_id IN (${placeholders}) AND t.date LIKE ? AND t.date <= ? ${statusCond}${typeSql}
+  `).all(...pids, `${month}-%`, today, ...typeParams);
 
   // 成员行 = 统计范围内「项目成员 ∪ 项目负责人 ∪ 有工时记录的人」（与路径/是否多选无关）
   // 所有 user id 统一转 number 后再入数组，避免成员下标与 users/byUser 的键类型错位
@@ -130,14 +144,17 @@ const DATE_STR_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * 管理员工时统计总览：指定日期范围内的总工时 / 记录数 / 项目数 / 部门数 / 人数，
- * 以及按部门、按项目（均按工时降序）与「项目 × 部门」交叉矩阵。
+ * 以及按部门、按项目（均按工时降序）、「项目 × 部门」交叉矩阵与「按工时类型」分组。
  * 口径与 projectStats / 全部工时列表对齐：
  *  - scope=approved 时仅统计 t.status='approved'（与 /api/stats/project 一致）
  *  - date > today 的异常记录不参与合计（沿用统计矩阵口径）
  *  - 部门取工时记录上的部门快照（t.dept_id，与「全部工时信息」列表同源），
  *    LEFT JOIN departments 取名，无部门显示「未分组」
  *  - 项目按 id 分组（同名项目不合并）、部门按 id 分组，名称仅作展示
- * @param {{from:string, to:string, scope?:string}} q 查询参数
+ *  - workType 类型筛选：默认「全部」不加任何类型 WHERE；其余与既有条件叠加
+ *  - 5 组查询共用同一 fromClause + rangeParams，保证
+ *    ΣbyType.hours = total = ΣbyDept.hours = ΣbyProject.hours、ΣbyType.recordCount = recordCount
+ * @param {{from:string, to:string, scope?:string, workType?:string}} q 查询参数
  * @returns {Promise<object>} overview 聚合结果
  */
 export async function adminOverview(q) {
@@ -154,14 +171,20 @@ export async function adminOverview(q) {
 
   const today = serverToday();
   const statusCond = scope === 'approved' ? "AND t.status = 'approved'" : '';
-  // 与「全部工时信息」列表同源的三表 join；t.date <= today 排除异常（未来日期）记录
+  // 类型筛选片段：'' → 空片段（不追加任何类型条件），保证默认「全部」与迭代前逐条一致。
+  const typeFilter = await buildWorkTypeFilter(q?.workType);
+  const typeSql = typeFilter.sql;
+  const typeParams = typeFilter.params;
+  // 与「全部工时信息」列表同源的三表 join + 固定的 LEFT JOIN work_types wt；
+  // t.date <= today 排除异常（未来日期）记录。此 fromClause 是 5 组查询的唯一事实源。
   const fromClause = `
     FROM timesheets t
     JOIN users u ON u.id = t.user_id
     LEFT JOIN departments d ON d.id = t.dept_id
     JOIN projects p ON p.id = t.project_id
-    WHERE t.date >= ? AND t.date <= ? AND t.date <= ? ${statusCond}`;
-  const rangeParams = [from, to, today];
+    LEFT JOIN work_types wt ON wt.id = t.work_type_id
+    WHERE t.date >= ? AND t.date <= ? AND t.date <= ? ${statusCond}${typeSql}`;
+  const rangeParams = [from, to, today, ...typeParams];
 
   // 1. 汇总：总工时 / 记录数 / 参与人数（SUM 兜底 0；decimalNumbers:true → number）
   const sum = await db.prepare(`
@@ -185,6 +208,20 @@ export async function adminOverview(q) {
     SELECT t.project_id AS projectId, t.dept_id AS deptId, SUM(t.hours) AS hours${fromClause}
     GROUP BY t.project_id, t.dept_id`).all(...rangeParams);
 
+  // 5. 按工时类型分组：复用同一 fromClause + rangeParams（同源保证）。
+  //    悬空引用 / NULL 的 typeId 统一为 NULL → 合并为一行「未分类」；
+  //    停用行 wt.id IS NOT NULL → 按原类型独立分组、deprecated=1，不并入未分类。
+  const typeRows = await db.prepare(`
+    SELECT
+      CASE WHEN wt.id IS NULL THEN NULL ELSE t.work_type_id END AS typeId,
+      CASE WHEN wt.id IS NULL THEN ${UNCLASSIFIED_LABEL_SQL} ELSE wt.name END AS name,
+      CASE WHEN wt.id IS NULL THEN 0 WHEN wt.enabled = 0 THEN 1 ELSE 0 END AS deprecated,
+      SUM(t.hours) AS hours,
+      COUNT(*) AS recordCount
+    ${fromClause}
+    GROUP BY typeId, name, deprecated
+    ORDER BY deprecated, hours DESC, name`).all(...rangeParams);
+
   const pIndex = new Map(projRows.map((r, i) => [r.projectId, i]));
   const dIndex = new Map(deptRows.map((r, i) => [r.deptId, i]));
   const cells = projRows.map(() => deptRows.map(() => 0));
@@ -203,6 +240,13 @@ export async function adminOverview(q) {
     userCount: sum.userCount,
     byDept: deptRows.map(r => ({ name: r.name, hours: r.hours })),
     byProject: projRows.map(r => ({ name: r.name, hours: r.hours })),
+    byType: typeRows.map(r => ({
+      typeId: r.typeId == null ? null : r.typeId,
+      name: r.name,
+      hours: r.hours,
+      recordCount: r.recordCount,
+      deprecated: !!r.deprecated,
+    })),
     matrix: {
       projects: projRows.map(r => r.name),
       depts: deptRows.map(r => r.name),

@@ -3,13 +3,18 @@
 import db from '../db.js';
 import { err } from '../utils/http.js';
 import { serverToday, nowStr, isValidDateStr } from '../utils/date.js';
+import { resolveEnabledWorkTypeId } from './workTypeService.js';
 
+// 统一 LEFT JOIN 字典表取类型名 / 启用状态；变更类接口的 serialize 也依赖这两列。
+// 不加外键：空值 / 悬空引用（wt.id IS NULL）一律归入「未分类」。
 const SELECT_RECORD = `
-  SELECT t.*, u.name AS user_name, d.name AS dept_name, p.name AS project_name, p.owner_id
+  SELECT t.*, u.name AS user_name, d.name AS dept_name, p.name AS project_name, p.owner_id,
+    wt.name AS work_type_name, wt.enabled AS work_type_enabled
   FROM timesheets t
   JOIN users u ON u.id = t.user_id
   LEFT JOIN departments d ON d.id = t.dept_id
-  JOIN projects p ON p.id = t.project_id`;
+  JOIN projects p ON p.id = t.project_id
+  LEFT JOIN work_types wt ON wt.id = t.work_type_id`;
 
 export async function getRecord(id) {
   return db.prepare(`${SELECT_RECORD} WHERE t.id = ?`).get(id);
@@ -71,10 +76,17 @@ export async function create(user, body) {
     const submit = body.submit === true;
     const now = nowStr();
     const dept = await db.prepare('SELECT dept_id FROM users WHERE id = ?').get(user.id);
+    // 类型三态（裁决 A）：校验放在 validatePayload 六步链之后，原有报错顺序与文案不变。
+    // ① 键不存在 → NULL（兼容旧客户端 / 冒烟脚本 / WPS / 未升级调用方）
+    // ② 显式 null → NULL；③ 其它值 → 服务端二次校验「当前启用字典项」，失败 400 INVALID_WORK_TYPE 不落库。
+    const hasType = Object.prototype.hasOwnProperty.call(body, 'workTypeId');
+    const newTypeId = (!hasType || body.workTypeId === null)
+      ? null
+      : await resolveEnabledWorkTypeId(body.workTypeId);
     const info = await db.prepare(`
-      INSERT INTO timesheets(user_id,dept_id,project_id,date,hours,content,status,submit_time,audit_time,auditor_id,audit_comment,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-    `).run(user.id, dept.dept_id, projectId, date, hours, content,
+      INSERT INTO timesheets(user_id,dept_id,project_id,date,hours,content,work_type_id,status,submit_time,audit_time,auditor_id,audit_comment,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(user.id, dept.dept_id, projectId, date, hours, content, newTypeId,
       submit ? 'submitted' : 'draft', submit ? now : null, null, null, '', now, now);
     const record = await getRecord(info.lastInsertRowid);
     return { record, dayTotal: await dayTotal(user.id, date) };
@@ -102,12 +114,19 @@ export async function update(user, id, body) {
     const { projectId, date, hours, content } = await validatePayload(user.id, body, { excludeId: id });
     const submit = body.submit === true;
     const now = nowStr();
-    // 条件更新：status 未变才生效（并发保护）
+    // 类型三态（裁决 A）：必须用 hasOwnProperty 区分「未传」与「传 null」——二者在值上都是 falsy。
+    // ① 未传 → old.work_type_id（保持原值不动）；② 传 null → 写 NULL；③ 传其它 → 校验启用项或 400。
+    const hasType = Object.prototype.hasOwnProperty.call(body, 'workTypeId');
+    let newTypeId;
+    if (!hasType) newTypeId = old.work_type_id;
+    else if (body.workTypeId === null) newTypeId = null;
+    else newTypeId = await resolveEnabledWorkTypeId(body.workTypeId);
+    // 条件更新：status 未变才生效（并发保护）。work_type_id=? 为静态 SQL，值来自上面的三态解析。
     const info = await db.prepare(`
-      UPDATE timesheets SET project_id=?, date=?, hours=?, content=?,
+      UPDATE timesheets SET project_id=?, date=?, hours=?, content=?, work_type_id=?,
         status=?, submit_time=?, audit_time=NULL, auditor_id=NULL, audit_comment='', updated_at=?
       WHERE id=? AND status IN ('draft','rejected','submitted')
-    `).run(projectId, date, hours, content, submit ? 'submitted' : 'draft',
+    `).run(projectId, date, hours, content, newTypeId, submit ? 'submitted' : 'draft',
       submit ? now : null, now, id);
     if (info.changes === 0) {
       throw err('STATE_CONFLICT', '该记录已被审核或已被修改，请刷新后重试');

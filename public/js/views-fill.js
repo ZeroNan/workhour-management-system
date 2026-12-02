@@ -25,6 +25,17 @@ async function checkHoursRule(date, newHours, excludeHours = 0) {
 async function renderFill(main) {
   const me = state.user;
   const projects = await api.get('/api/projects/mine');
+  await loadWorkTypes();   // 吞异常，绝不阻塞首屏 / 不白屏
+  const dictReady = workTypeDictReady();
+  // U1：默认取字典 isDefault 且启用的项（研发）；不给「全部」「未分类」可写入选项。
+  const defaultItem = dictReady ? (workTypeDict.find(w => w.isDefault && w.enabled !== false) || null) : null;
+  const hasDefault = !!defaultItem;
+  const typeOptions = hasDefault
+    ? workTypeFormOptions(defaultItem.id)
+    : (dictReady ? `<option value="" selected disabled>请选择工时类型</option>${workTypeFormOptions('')}` : workTypeFormOptions(''));
+  const typeError = !dictReady
+    ? '工时类型字典加载失败，请刷新重试'
+    : (hasDefault ? '' : '字典未配置默认类型，请联系管理员');
   const projOpts = projects.map(p => opt(p.id, p.name, '')).join('');
   main.innerHTML = `
     <div class="page-head"><h2>填报工时</h2></div>
@@ -49,6 +60,11 @@ async function renderFill(main) {
           <input type="number" id="f-hours" step="0.5" min="0.5" max="24" placeholder="如 7 或 3.5">
           <span class="ferr" id="e-hours"></span>
         </div>
+        <div class="fg">
+          <label>工时类型 *</label>
+          <select id="f-worktype" ${dictReady ? '' : 'disabled'}>${typeOptions}</select>
+          <span class="ferr" id="e-worktype">${esc(typeError)}</span>
+        </div>
         <div class="fg wide">
           <label>工作内容 *</label>
           <textarea id="f-content" rows="3" placeholder="请填写当日具体工作内容"></textarea>
@@ -56,8 +72,8 @@ async function renderFill(main) {
         </div>
       </div>
       <div class="form-actions">
-        <button class="btn" id="f-save">保存（未提交）</button>
-        <button class="btn btn-primary" id="f-submit">保存并提交</button>
+        <button class="btn" id="f-save" ${dictReady ? '' : 'disabled'}>保存（未提交）</button>
+        <button class="btn btn-primary" id="f-submit" ${dictReady ? '' : 'disabled'}>保存并提交</button>
       </div>` : `
       <div class="empty">您暂未加入任何项目，请联系管理员将您添加为项目成员后再填报工时。</div>`}
     </div>`;
@@ -75,21 +91,32 @@ async function renderFill(main) {
   updDaySum();
 
   const doSave = async submitFlag => {
-    ['project', 'date', 'hours', 'content'].forEach(k => $('#e-' + k).textContent = '');
+    // 字典加载失败：保留下拉位置的可见错误，两个保存按钮已禁用，绝不静默提交
+    if (!workTypeDictReady()) { toast('工时类型字典加载失败，请刷新重试', 'error'); return; }
+    ['project', 'date', 'hours', 'worktype', 'content'].forEach(k => $('#e-' + k).textContent = '');
     const projectId = $('#f-project').value;
     const date = $('#f-date').value;
     const hours = Number($('#f-hours').value);
     const content = $('#f-content').value.trim();
+    const workTypeId = $('#f-worktype').value;
     let ok = true;
     if (!projectId) { $('#e-project').textContent = '请选择项目'; ok = false; }
     if (!date)      { $('#e-date').textContent = '请选择日期'; ok = false; }
     else if (date > todayStr()) { $('#e-date').textContent = '工时日期不能晚于今天'; ok = false; }
     if (!hours || hours <= 0 || hours > 24) { $('#e-hours').textContent = '工时必须大于 0 且不超过 24 小时'; ok = false; }
+    // 类型必填 + 与字典同源的启用项校验（服务端还会二次校验）
+    if (!workTypeId) { $('#e-worktype').textContent = '请选择工时类型'; ok = false; }
+    else if (!workTypeDict.some(w => String(w.id) === String(workTypeId) && w.enabled !== false)) {
+      $('#e-worktype').textContent = '工时类型无效，请刷新重试'; ok = false;
+    }
     if (!content)   { $('#e-content').textContent = '工作内容不能为空'; ok = false; }
     if (!ok) return;
     if (!(await checkHoursRule(date, hours))) return;
     try {
-      await api.post('/api/timesheets', { projectId: Number(projectId), date, hours, content, submit: submitFlag });
+      await api.post('/api/timesheets', {
+        projectId: Number(projectId), date, hours, content,
+        workTypeId: Number(workTypeId), submit: submitFlag,
+      });
       toast(submitFlag ? '已保存并提交，等待项目负责人审核' : '已保存为「未提交」草稿');
       $('#f-hours').value = '';
       $('#f-content').value = '';
@@ -106,7 +133,7 @@ async function renderFill(main) {
 }
 
 /* ---------- 我的记录列表 ---------- */
-const myListFilters = { project:'', status:'', from:'', to:'' };
+const myListFilters = { project:'', status:'', workType: '', from:'', to:'' };
 
 /* 当前筛选条件 → 查询串（列表请求与导出请求共用，保证条件完全一致） */
 function myListQuery(filters) {
@@ -114,6 +141,7 @@ function myListQuery(filters) {
   const qs = new URLSearchParams();
   if (f.project) qs.set('projectId', f.project);
   if (f.status) qs.set('status', f.status);
+  if (f.workType) qs.set('workType', f.workType);   // 空串不追加 → 等价「全部」，不加任何类型 WHERE
   if (f.from) qs.set('from', f.from);
   if (f.to) qs.set('to', f.to);
   return qs.toString();
@@ -122,6 +150,10 @@ function myListQuery(filters) {
 async function renderMyList(main) {
   const me = state.user;
   const f = myListFilters;
+  await loadWorkTypes();   // 吞异常，字典失败不阻塞列表渲染
+  const dictReady = workTypeDictReady();
+  // 字典不可用时等价「全部」：不追加 workType 条件，避免 disabled 占位与实际筛选不一致
+  if (!dictReady && f.workType) f.workType = '';
   const projects = await api.get('/api/projects/mine');
   const qs = myListQuery(f);
   const list = await api.get('/api/timesheets' + (qs ? '?' + qs : ''));
@@ -144,6 +176,7 @@ async function renderMyList(main) {
         <td>${t.date}${t.anomaly ? ' <span class="badge b-rej">异常</span>' : ''}</td>
         <td class="left">${esc(t.projectName)}</td>
         <td>${fmtH(t.hours)}</td>
+        <td>${esc(t.workTypeName || '未分类')}</td>
         <td class="left td-content" title="${esc(t.content)}">${esc(t.content)}</td>
         <td>${badge(t.status)}</td>
         <td class="left td-content">${t.auditComment ? '<span class="t-warn">' + esc(t.auditComment) + '</span>' : '<span class="muted">—</span>'}</td>
@@ -158,6 +191,8 @@ async function renderMyList(main) {
         <div class="filter"><label>项目</label>
           <select id="ml-proj"><option value="">全部项目</option>${projects.map(p => opt(p.id, p.name, f.project)).join('')}</select></div>
         <div class="filter"><label>状态</label><select id="ml-status">${statusOpts}</select></div>
+        <div class="filter"><label>工时类型</label>
+          <select id="ml-worktype" ${dictReady ? '' : 'disabled'}>${workTypeFilterOptions(f.workType)}</select></div>
         <div class="filter"><label>日期从</label><input type="date" id="ml-from" value="${f.from}"></div>
         <div class="filter"><label>至</label><input type="date" id="ml-to" value="${f.to}"></div>
         <div class="filter filter-export">
@@ -169,7 +204,7 @@ async function renderMyList(main) {
       ${list.length ? `
       <div class="tbl-wrap"><table class="tbl">
         <thead><tr>
-          <th>日期</th><th>项目</th><th>工时(h)</th><th class="left">工作内容</th>
+          <th>日期</th><th>项目</th><th>工时(h)</th><th>类型</th><th class="left">工作内容</th>
           <th>状态</th><th class="left">退回意见</th><th>操作</th>
         </tr></thead>
         <tbody>${rows}</tbody>
@@ -178,6 +213,7 @@ async function renderMyList(main) {
 
   bindFilter('ml-proj', f, 'project');
   bindFilter('ml-status', f, 'status');
+  bindFilter('ml-worktype', f, 'workType');
   bindFilter('ml-from', f, 'from');
   bindFilter('ml-to', f, 'to');
 
@@ -196,7 +232,8 @@ async function renderMyList(main) {
   const exportStatusEl = $('#ml-export-status');
   if (exportStatusEl) exportStatusEl.textContent = listEmpty ? '无记录可导出' : '';
 
-  makeTableResizable(main.querySelector('.tbl'), 'fill-list');
+  // 裁决 D：插入「类型」列后列宽按列索引记忆会串列，键升级为 -v2
+  makeTableResizable(main.querySelector('.tbl'), 'fill-list-v2');
 
   main.querySelector('.tbl-wrap')?.addEventListener('click', async e => {
     const btn = e.target.closest('[data-act]');
@@ -247,8 +284,8 @@ async function renderMyList(main) {
  */
 const EXPORT_PAGE_SIZE = 500;    // 每批条数（后端 limit 上限 1000，取 500 更平稳）
 const EXPORT_MAX_BATCHES = 100;  // 最多 100 批 = 5 万条；第 100 批仍满批时无法确认后面是否还有数据，按超限中止（可完整导出的上限为 49999 条）
-const EXPORT_HEADER = ['日期', '项目', '工时(h)', '工作内容', '状态', '退回意见'];
-const EXPORT_COL_WIDTHS = [{ wch: 12 }, { wch: 24 }, { wch: 9 }, { wch: 60 }, { wch: 10 }, { wch: 32 }];
+const EXPORT_HEADER = ['日期', '项目', '工时(h)', '类型', '工作内容', '状态', '退回意见'];
+const EXPORT_COL_WIDTHS = [{ wch: 12 }, { wch: 24 }, { wch: 9 }, { wch: 12 }, { wch: 60 }, { wch: 10 }, { wch: 32 }];
 
 /* 单条记录 → 导出行（与列表可见列一致，「操作」列不导出） */
 function myListExportRow(t) {
@@ -256,6 +293,7 @@ function myListExportRow(t) {
     t.date == null ? '' : t.date,
     t.projectName == null ? '' : t.projectName,
     Number(fmtH(Number(t.hours) || 0)),   // 数值类型：Excel 中可直接 SUM/透视
+    t.workTypeName || '未分类',                                        // 第 4 列「类型」，过 CSV 公式注入防护
     t.content == null ? '' : t.content,                                   // 工作内容不截断
     (STATUS[t.status] && STATUS[t.status].label) || t.status || '',
     t.auditComment || '',
@@ -365,9 +403,21 @@ async function exportMyList(format) {
 }
 
 /* 单条工时记录编辑弹窗（列表页「编辑」入口） */
-function openRecordEditor(t, myProjectsCache) {
+async function openRecordEditor(t, myProjectsCache) {
   let ps = myProjectsCache || [];
   if (!ps.some(p => p.id === t.projectId)) ps = ps.concat([{ id: t.projectId, name: t.projectName }]);
+  await loadWorkTypes();   // 吞异常，弹窗局部降级
+  const dictReady = workTypeDictReady();
+  // U2：当前值合法（存在且属启用项）→ 回填；空 / 悬空 / 停用 / 非法 → 额外「未分类（保持原值）」并默认选中
+  const enabledIds = dictReady
+    ? workTypeDict.filter(w => w.enabled !== false).map(w => String(w.id))
+    : [];
+  const curType = t.workTypeId == null ? '' : String(t.workTypeId);
+  const validCur = curType !== '' && enabledIds.includes(curType) && !t.workTypeDisabled;
+  const keepUnclassified = !validCur;
+  const selected = validCur ? curType : '';
+  const typeOptions = workTypeFormOptions(selected, { keepUnclassified });
+  const typeError = dictReady ? '' : '工时类型字典加载失败，请刷新重试';
   const m = openModal('编辑工时记录', `
     <div class="form-grid">
       <div class="fg"><label>项目 *</label>
@@ -375,27 +425,40 @@ function openRecordEditor(t, myProjectsCache) {
       <div class="fg"><label>日期（不可晚于今天） *</label><input type="date" id="re-date" value="${t.date}" max="${todayStr()}"></div>
       <div class="fg"><label>工时（小时） *</label>
         <input type="number" id="re-hours" step="0.5" min="0.5" max="24" value="${t.hours}"></div>
+      <div class="fg"><label>工时类型 *</label>
+        <select id="re-worktype" ${dictReady ? '' : 'disabled'}>${typeOptions}</select>
+        <span class="ferr" id="re-type-err">${esc(typeError)}</span></div>
       <div class="fg wide"><label>工作内容 *</label>
         <textarea id="re-content" rows="3">${esc(t.content)}</textarea></div>
       ${t.status === 'rejected' ? `<div class="fg wide"><label>退回意见</label><div class="audit-c">${esc(t.auditComment)}</div></div>` : ''}
     </div>
     <div class="modal-actions">
       <button class="btn" data-close>取消</button>
-      <button class="btn" id="re-save">保存</button>
-      <button class="btn btn-primary" id="re-submit">保存并提交</button>
+      <button class="btn" id="re-save" ${dictReady ? '' : 'disabled'}>保存</button>
+      <button class="btn btn-primary" id="re-submit" ${dictReady ? '' : 'disabled'}>保存并提交</button>
     </div>`);
   const doSave = async submitFlag => {
+    if (!workTypeDictReady()) { toast('工时类型字典加载失败，请刷新重试', 'error'); return; }
     const projectId = m.querySelector('#re-proj').value;
     const date = m.querySelector('#re-date').value;
     const hours = Number(m.querySelector('#re-hours').value);
     const content = m.querySelector('#re-content').value.trim();
+    const workTypeSel = m.querySelector('#re-worktype').value;
     if (!projectId || !date || !hours || hours <= 0 || hours > 24 || !content) {
       toast('请完整填写项目、日期、工时（0~24）与工作内容', 'error'); return;
     }
     if (date > todayStr()) { toast('工时日期不能晚于今天', 'error'); return; }
+    // '' → null（PUT「传 null 写 NULL」）；具体项 → 数字 id，且与字典同源校验
+    const newTypeId = workTypeSel === '' ? null : Number(workTypeSel);
+    if (newTypeId !== null && !workTypeDict.some(w => String(w.id) === String(newTypeId) && w.enabled !== false)) {
+      toast('工时类型无效，请刷新重试', 'error'); return;
+    }
     if (!(await checkHoursRule(date, hours, date === t.date ? t.hours : 0))) return;  // 当日合计排除本条现有工时
     try {
-      await api.put(`/api/timesheets/${t.id}`, { projectId: Number(projectId), date, hours, content, submit: submitFlag });
+      await api.put(`/api/timesheets/${t.id}`, {
+        projectId: Number(projectId), date, hours, content,
+        workTypeId: newTypeId, submit: submitFlag,
+      });
       closeModal();
       toast(submitFlag ? '已保存并提交' : '已保存');
       renderView();

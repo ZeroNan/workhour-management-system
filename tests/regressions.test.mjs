@@ -58,7 +58,8 @@ function memoryDB() {
     if (sql.includes('FROM project_members')) return { x: 1 };
     if (sql.startsWith('SELECT dept_id')) return { dept_id: 1 };
     if (sql.startsWith('INSERT INTO timesheets')) {
-      const r = { id: rows.length + 1, user_id: p[0], dept_id: p[1], project_id: p[2], date: p[3], hours: p[4], content: p[5], status: sql.includes("'submitted'") ? 'submitted' : p[6] };
+      // 桩按固定下标解析参数：新增 work_type_id 列后 status 由 p[6] 顺延到 p[7]（WPS sync 的 INSERT 仍写死 'submitted'，走前一分支不受影响）。
+      const r = { id: rows.length + 1, user_id: p[0], dept_id: p[1], project_id: p[2], date: p[3], hours: p[4], content: p[5], status: sql.includes("'submitted'") ? 'submitted' : p[7] };
       rows.push(r); return { lastInsertRowid: r.id, changes: 1 };
     }
     if (sql.startsWith('INSERT IGNORE')) return { changes: 1 };
@@ -73,7 +74,8 @@ function memoryDB() {
       await lock('record:' + p[8]);
       const row = rows.find(r => r.id === p[8]);
       if (row.status === 'approved') return { changes: 0 };
-      Object.assign(row, { project_id: p[0], date: p[1], hours: p[2], content: p[3], status: p[4] }); return { changes: 1 };
+      // 新增 work_type_id 列后 status 由 p[4] 顺延到 p[5]；id 仍在末位 p[8]，lock 下标不变。
+      Object.assign(row, { project_id: p[0], date: p[1], hours: p[2], content: p[3], status: p[5] }); return { changes: 1 };
     }
     if (sql.startsWith("UPDATE timesheets SET status='approved'")) {
       assert.ok(context.getStore().keys.has('record:' + p[3]));

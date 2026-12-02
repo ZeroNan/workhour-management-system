@@ -6,6 +6,7 @@ import { err, wrap } from '../utils/http.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { isValidMonthStr, serverToday } from '../utils/date.js';
 import * as svc from '../services/timesheetService.js';
+import { buildWorkTypeFilter } from '../services/workTypeService.js';
 
 const router = Router();
 
@@ -16,6 +17,10 @@ function serialize(t) {
     date: t.date, hours: t.hours, content: t.content, status: t.status,
     submitTime: t.submit_time, auditTime: t.audit_time, auditComment: t.audit_comment,
     anomaly: t.date > serverToday(), // 历史脏数据标记（>服务器今天的记录）
+    // 类型：查询侧统一 LEFT JOIN work_types wt 取两列；空 / 悬空引用显示「未分类」。
+    workTypeId: t.work_type_id == null ? null : t.work_type_id,
+    workTypeName: t.work_type_name || '未分类',
+    workTypeDisabled: t.work_type_enabled === 0,
   };
 }
 
@@ -23,14 +28,29 @@ function serialize(t) {
 // 统一 camelCase 契约，并不再把 user_id/dept_id/owner_id 等内部字段泄漏给前端。
 const serializeResult = (r) => (r && r.record ? { ...r, record: serialize(r.record) } : r);
 
+/**
+ * 把 buildWorkTypeFilter 的 ' AND ...' 片段并入 conds / params。
+ * conds 用 ' AND ' 连接，故需去掉片段首部的 AND；参数追加在既有条件参数之后，
+ * LIMIT / OFFSET 的参数仍由调用方最后追加，保证占位符顺序一致。
+ * @param {{sql:string,params:number[]}} typeFilter
+ * @param {string[]} conds
+ * @param {unknown[]} params
+ */
+function applyTypeFilter(typeFilter, conds, params) {
+  if (typeFilter.sql) conds.push(typeFilter.sql.replace(/^\s*AND\s+/i, ''));
+  params.push(...typeFilter.params);
+}
+
 // 25. 月度视图（放在参数路由前，避免 :id 吞掉）
 router.get('/monthly', requireAuth, wrap(async (req, res) => {
   const month = String(req.query.month || '');
   if (!isValidMonthStr(month)) throw err('VALIDATION_ERROR', 'month 格式应为 YYYY-MM');
   const today = serverToday();
   const rows = await db.prepare(`
-    SELECT t.*, p.name AS project_name FROM timesheets t
+    SELECT t.*, p.name AS project_name, wt.name AS work_type_name, wt.enabled AS work_type_enabled
+    FROM timesheets t
     JOIN projects p ON p.id = t.project_id
+    LEFT JOIN work_types wt ON wt.id = t.work_type_id
     WHERE t.user_id = ? AND t.date LIKE ? ORDER BY t.date, t.id`).all(req.user.id, `${month}-%`);
   const projectIds = [];
   const projects = [];
@@ -63,13 +83,17 @@ router.get('/all', requireRole('admin'), wrap(async (req, res) => {
   if (from) { conds.push('t.date >= ?'); params.push(from); }
   if (to) { conds.push('t.date <= ?'); params.push(to); }
   if (status) { conds.push('t.status = ?'); params.push(status); }
+  // 类型筛选：默认「全部」时返回空片段，不追加任何类型 WHERE（WT-19 底线）。
+  applyTypeFilter(await buildWorkTypeFilter(req.query.workType), conds, params);
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
   const rows = await db.prepare(`
-    SELECT t.*, u.name AS user_name, d.name AS dept_name, p.name AS project_name
+    SELECT t.*, u.name AS user_name, d.name AS dept_name, p.name AS project_name,
+      wt.name AS work_type_name, wt.enabled AS work_type_enabled
     FROM timesheets t
     JOIN users u ON u.id = t.user_id
     LEFT JOIN departments d ON d.id = t.dept_id
-    JOIN projects p ON p.id = t.project_id ${where}
+    JOIN projects p ON p.id = t.project_id
+    LEFT JOIN work_types wt ON wt.id = t.work_type_id ${where}
     ORDER BY t.date DESC, t.id DESC`).all(...params);
   res.json(rows.map(serialize));
 }));
@@ -149,15 +173,19 @@ router.get('/', requireAuth, wrap(async (req, res) => {
   if (status) { conds.push('t.status = ?'); params.push(status); }
   if (from) { conds.push('t.date >= ?'); params.push(from); }
   if (to) { conds.push('t.date <= ?'); params.push(to); }
+  // 类型筛选并入 conds/params；LIMIT / OFFSET 的参数仍在最后追加。
+  applyTypeFilter(await buildWorkTypeFilter(req.query.workType), conds, params);
   // LIMIT / OFFSET 仅以参数化（数值）方式追加，不拼接字符串
   const paging = limit > 0 ? ' LIMIT ? OFFSET ?' : '';
   if (limit > 0) params.push(limit, offset);
   const rows = await db.prepare(`
-    SELECT t.*, u.name AS user_name, d.name AS dept_name, p.name AS project_name
+    SELECT t.*, u.name AS user_name, d.name AS dept_name, p.name AS project_name,
+      wt.name AS work_type_name, wt.enabled AS work_type_enabled
     FROM timesheets t
     JOIN users u ON u.id = t.user_id
     LEFT JOIN departments d ON d.id = t.dept_id
     JOIN projects p ON p.id = t.project_id
+    LEFT JOIN work_types wt ON wt.id = t.work_type_id
     WHERE ${conds.join(' AND ')}
     ORDER BY t.date DESC, t.id DESC${paging}`).all(...params);
   res.json(rows.map(serialize));   // 响应结构保持为数组
