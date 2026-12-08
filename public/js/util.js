@@ -238,3 +238,13 @@ function makeTableResizable(table, key) {
     th.appendChild(grip);
   });
 }
+
+/* ---------- 全局开关：审核通过后禁止继续填报 ----------
+ * 实时读取、零缓存、不落 localStorage，仅体验层使用（月度视图 locked 判定 / 系统设置面板）；
+ * 写入侧安全边界始终在服务端。不吞网络异常：api.get 抛错直接传播，由调用方自行决定
+ * fail-safe 到开启或显示可见错误；仅对响应结构异常做兜底。 */
+/** 实时读取「审核通过后禁止继续填报」全局开关；零缓存、不落 localStorage。仅体验层使用。 */
+async function fetchDayLockEnabled() {
+  const r = await api.get('/api/system-config/daylock');
+  return r && typeof r.dayLockEnabled === 'boolean' ? r.dayLockEnabled : true;
+}

@@ -4,6 +4,7 @@ import db from '../db.js';
 import { err } from '../utils/http.js';
 import { serverToday, nowStr, isValidDateStr } from '../utils/date.js';
 import { resolveEnabledWorkTypeId } from './workTypeService.js';
+import { isDayLockEnabled } from './systemConfigService.js';
 
 // 统一 LEFT JOIN 字典表取类型名 / 启用状态；变更类接口的 serialize 也依赖这两列。
 // 不加外键：空值 / 悬空引用（wt.id IS NULL）一律归入「未分类」。
@@ -34,6 +35,17 @@ export async function dayEditable(userId, date) {
   return rows.length === 0 || rows.some(r => r.status !== 'approved');
 }
 
+/**
+ * 能否在该日新增 / 移入工时：受全局 daylock 开关条件化。
+ * 开关 ON（默认，含 key 缺失 / 异常值 / 查询异常）沿用 dayEditable 原有判定；
+ * 开关 OFF 时直接放行，使已全部审核通过的日期仍可新增 / 移入工时。
+ * 注意：approved 记录本身仍为只读，由 update()/remove() 的独立护栏保证，不在此处放开。
+ */
+async function canAddOrMoveOnDay(userId, date) {
+  if (!(await isDayLockEnabled())) return true;
+  return dayEditable(userId, date);
+}
+
 /** 写入侧统一校验链：日期/工时/内容/成员资格/24h/日可编辑 */
 async function validatePayload(userId, body, { excludeId = null } = {}) {
   const { projectId, date, hours, content } = body;
@@ -60,8 +72,8 @@ async function validatePayload(userId, body, { excludeId = null } = {}) {
   if (total > 24 + 1e-9) {
     throw err('HOURS_EXCEEDED', `每日合计不能超过 24 小时（本次将合计 ${Math.round(total * 100) / 100} 小时）`);
   }
-  // 当日已全部通过审核：不可新增/移入
-  if (!(await dayEditable(userId, date))) {
+  // 当日已全部通过审核：不可新增/移入（全局开关 OFF 时放行；开关状态只从 DB 读）
+  if (!(await canAddOrMoveOnDay(userId, date))) {
     throw err('DAY_NOT_EDITABLE', '该日工时已全部通过审核，不可再填报');
   }
   return { projectId: Number(projectId), date, hours: h, content: content.trim() };
@@ -296,5 +308,5 @@ export async function daySummary(user, date) {
   if (!isValidDateStr(date)) throw err('VALIDATION_ERROR', '日期格式非法，应为 YYYY-MM-DD');
   const today = serverToday();
   const total = await dayTotal(user.id, date);
-  return { date, total, editable: await dayEditable(user.id, date), future: date > today };
+  return { date, total, editable: await canAddOrMoveOnDay(user.id, date), future: date > today };
 }

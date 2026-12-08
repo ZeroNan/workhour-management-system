@@ -3,7 +3,10 @@
 
 async function renderMonthly(main) {
   const ym = state.month || curYM();
-  const data = await api.get(`/api/timesheets/monthly?month=${ym}`);
+  const [data, dayLockOn] = await Promise.all([
+    api.get(`/api/timesheets/monthly?month=${ym}`),
+    fetchDayLockEnabled().catch(() => true),
+  ]);
   const today = data.today;   // 服务端基准，不读本地时钟
   const recs = data.records.filter(r => !r.anomaly);
   const anomalies = data.records.filter(r => r.anomaly);
@@ -29,7 +32,8 @@ async function renderMonthly(main) {
         const dayRecs = recs.filter(t => t.date === dt);
         // 整日锁定 = 当日有记录且全部 approved（与 dayEditable 口径一致）；
         // 空单元格同样受此约束，避免"界面可点、保存才报 409"（QA UI-06）。
-        const dayLocked = dayRecs.length > 0 && dayRecs.every(t => t.status === 'approved');
+        // 全局开关关闭时整日不锁定（dayLockOn 实时读取，读失败 fail-safe 到 true）。
+        const dayLocked = dayLockOn && dayRecs.length > 0 && dayRecs.every(t => t.status === 'approved');
         const h = dayRecs.filter(t => t.projectId === p.id).reduce((s, t) => s + t.hours, 0);
         if (!h) return `<td class="c-empty ${dayLocked ? 'locked' : 'editable'}" data-date="${dt}" title="${dayLocked ? '该日已全部通过，不可修改' : '点击填报/修改当日工时'}">—</td>`;
         return `<td class="c-h ${dayLocked ? 'locked' : 'editable'}" data-date="${dt}" title="${dt}">${fmtH(h)}</td>`;
@@ -54,7 +58,7 @@ async function renderMonthly(main) {
       <div class="legend">
         <span class="lg lg-ok"><i></i>合计 = 7 小时（正常）</span>
         <span class="lg lg-warn"><i></i>合计 ≠ 7 小时（警示）</span>
-        <span>点击日期单元格可修改当日工时；浅灰底为周末；已全部通过的日期为只读；蓝框为今天</span>
+        <span>点击日期单元格可修改当日工时；浅灰底为周末；${dayLockOn ? '已全部通过的日期为只读' : '已关闭审核后填报限制，审核通过的日期仍可继续录入'}；蓝框为今天</span>
       </div>
       ${anomalies.length ? `
       <div class="anomaly-box">

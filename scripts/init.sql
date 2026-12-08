@@ -205,5 +205,7 @@ INSERT INTO timesheets (user_id, dept_id, project_id, `date`, hours, content, st
 
 -- 元信息
 INSERT INTO app_meta (`key`, value) VALUES ('seeded_at', NOW());
+-- 全局开关：'1'=ON（审核通过日锁定，限制生效），'0'=OFF（放行）；默认 ON 保持原有行为。
+INSERT INTO app_meta (`key`, value) VALUES ('day_lock_after_approved', '1');
 
 SELECT 'init done: wtms database initialized.' AS result;

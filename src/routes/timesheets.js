@@ -99,6 +99,9 @@ router.get('/all', requireRole('admin'), wrap(async (req, res) => {
 }));
 
 // 20. 日汇总
+// editable 语义：该用户该日能否「新增 / 移入」工时。受全局 daylock 开关条件化：
+// ON（默认）时沿用 dayEditable 判定；OFF 时对已全部审核通过的日期仍放行。开关只从 DB 读，忽略 body 内客户端声明。
+// approved 记录本身仍为只读，由 service.update() 的独立护栏保证，与本字段无关。
 router.get('/day-summary', requireAuth, wrap(async (req, res) => {
   res.json(await svc.daySummary(req.user, String(req.query.date || '')));
 }));

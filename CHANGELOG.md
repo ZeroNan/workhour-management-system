@@ -5,9 +5,13 @@
 
 ## [Unreleased]
 
+> **本次迭代上线说明**：可直接上线、迁移脚本可选：配置缺失按开启处理，升级后行为零变化（默认保持原有「审核通过后不可再填报」限制，仅管理员可在「系统设置」中关闭）。
+
 > **升级前置：存量库必须先执行 `scripts/migrate-worktype.sql`**（DBA 备份 → 执行幂等迁移 → 验证 SQL → 再发布代码）。迁移为纯 additive：只新增字典表、三条种子、可空列与索引，不改写任何存量工时记录。全新部署使用更新后的 `scripts/init.sql` / `scripts/init-workhour.sql`，无需再执行迁移脚本。
 
 ### 新增 (Added)
+- 「审核通过后禁止继续填报」全局开关：新增 `GET /api/system-config/daylock`（登录即可读，返回 `{dayLockEnabled:boolean}`）与 `PUT /api/system-config/daylock`（body `{dayLockEnabled:boolean}`，仅 admin，否则 403）两个配置接口；新增 `day_lock_after_approved` 配置项（缺失按开启处理）。
+- 基础数据管理新增「系统设置」tab：原生 checkbox 即点即存、PUT 后实时读回写、读失败显示可见错误并禁用 toggle，不设独立保存按钮；状态文案为「已开启 / 已关闭」。
 - 工时类型字典：新增 `work_types` 表与三条种子（研发 / 运维 / 管理），提供只读接口 `GET /api/work-types`（需登录、返回裸数组，含「已停用但仍有工时记录引用」并标注 `deprecated` 的项）；`timesheets` 新增可空列 `work_type_id INT NULL DEFAULT NULL`（存字典引用、不加外键）与索引 `idx_ts_work_type`。
 - 新增表单必填「工时类型 *」下拉（默认取字典 `isDefault` 项）、编辑弹窗类型回填与「未分类（保持原值）」；`POST` / `PUT /api/timesheets` 接收可选 `workTypeId`，服务端按当前启用字典项二次校验。
 - 4 处类型筛选（工时统计 astats / 我的工时列表及其 CSV·Excel 导出 / 全部工时信息 / 项目统计及其导出），默认均「全部」；新增虚拟「未分类」选项（空值与悬空引用），空 / 悬空 / 非法残留统一显示「未分类」，统计里独立成组。
@@ -23,6 +27,8 @@
 - 项目统计支持多选项目并一次性导出汇总结果；未选择或全选时按全部可见项目汇总。
 
 ### 变更 (Changed)
+- `day-summary.editable` 语义澄清：表示「该日能否新增 / 移入工时」，受全局开关 `day_lock_after_approved` 条件化；`approved` 记录本身始终只读，由 `update()` 状态机独立保证，与开关无关。
+- 月度视图「整日锁定」条件化：仅当全局开关开启且当日记录全部 `approved` 时才置只读；开关关闭时已通过日期仍可继续录入，legend 文案随之切换；配置读取失败 fail-safe 到开启、不白屏。
 - `GET /api/timesheets`、`/all`、`/monthly` 响应每条新增 `workTypeId` / `workTypeName` / `workTypeDisabled` 三个可选字段；`GET /api/stats/admin/overview` 新增 `byType` 分组；所有既有接口在未传 `workType` 时行为与响应结构不变（仅新增可选字段），结果与迭代前逐条一致。
 - 插入新列后列宽记忆键升级为 `fill-list-v2` / `admin-list-v2`（`audit-list` 列结构不变、保持原键），避免历史 localStorage 按列索引记忆串列；`makeTableResizable` 本体不改。
 - 字典接口失败时新增表单 / 编辑弹窗显示可见错误并禁用保存按钮，4 处筛选下拉显示 disabled 占位且不追加 `workType` 条件（等价「全部」），其它页面照常渲染，不硬编码三项、不静默空下拉。

@@ -1,12 +1,13 @@
 'use strict';
 /* 管理员：基础数据管理（部门/项目/人员）+ 全部工时 + 按项目统计 + Excel 导出（本地 vendor SheetJS，降级 CSV） */
-let baseTab = 'dept';  // dept | project | user
+let baseTab = 'dept';  // dept | project | user | system
 
 async function renderBase(main) {
   const tabs = [
     { k:'dept',   label:'部门管理' },
     { k:'project', label:'项目管理' },
     { k:'user',   label:'人员管理' },
+    { k:'system', label:'系统设置' },
   ];
   main.innerHTML = `
     <div class="page-head"><h2>基础数据管理</h2></div>
@@ -18,7 +19,84 @@ async function renderBase(main) {
   const body = $('#base-body');
   if (baseTab === 'dept') await renderDeptTab(body);
   else if (baseTab === 'project') await renderProjectTab(body);
-  else await renderUserTab(body);
+  else if (baseTab === 'user') await renderUserTab(body);
+  else if (baseTab === 'system') await renderSystemTab(body);
+}
+
+/* ---------- 系统设置：审核通过后禁止继续填报（全局开关） ----------
+ * 零缓存实时读；即点即存（PUT 成功后重新实时读回写）；读失败显示可见错误并禁用 toggle，
+ * 不静默假定「已开启」。approved 记录本身仍只读，本开关只影响「能否新增」。 */
+async function renderSystemTab(body) {
+  const toggleEl = () => $('#dl-toggle');
+  const stateEl  = () => $('#dl-state');
+  const curEl    = () => $('#dl-cur');
+  const msgEl    = () => $('#dl-msg');
+
+  /* 依开关值同步 toggle 与全部状态文案：读回 / 乐观翻转 / 回滚共用唯一改写点。
+   * on===true → 已开启；on===false → 已关闭；其余（读取失败）→ 读取失败。 */
+  const labelOf = on => on === true ? '已开启' : on === false ? '已关闭' : '读取失败';
+  const paint = on => {
+    const t = toggleEl();
+    if (t) t.checked = on === true;
+    const label = labelOf(on);
+    if (stateEl()) stateEl().textContent = label;
+    if (curEl()) curEl().textContent = `当前状态：${label} · 仅管理员可修改`;
+  };
+
+  /* 骨架：toggle 初始 disabled，读到配置成功后再启用，避免读失败时误操作。 */
+  body.innerHTML = `
+    <div class="card">
+      <h3 style="margin:0 0 14px;font-size:15px">审核通过后禁止继续填报</h3>
+      <div style="display:flex;align-items:center;gap:16px;margin-bottom:14px">
+        <label class="dl-switch">
+          <input type="checkbox" id="dl-toggle" disabled>
+          <span>全局开关</span>
+        </label>
+        <span class="hint" id="dl-state">读取中…</span>
+      </div>
+      <div class="muted" style="line-height:1.9">
+        <div>开启：某日工时全部通过审核后，该日期不可再继续填报新工时。</div>
+        <div>关闭：已全部通过审核的日期，仍可继续录入新工时。</div>
+        <div>仅对此后新增的数据生效，不改变已有工时与审核结果。</div>
+      </div>
+      <div class="hint" id="dl-cur" style="margin-top:14px">当前状态：读取中… · 仅管理员可修改</div>
+      <div class="hint" id="dl-msg" style="margin-top:6px" role="status"></div>
+    </div>`;
+
+  let confirmed = true;   /* 最近一次由服务端确认的开关值，作为回滚基准 */
+  let ready = false;
+  try {
+    confirmed = await fetchDayLockEnabled();
+    paint(confirmed);
+    toggleEl().disabled = false;
+    msgEl().textContent = '';
+    ready = true;
+  } catch (e) {
+    paint(null);
+    msgEl().textContent = `无法读取当前设置（${(e && e.message) || '网络异常'}），请刷新页面重试。`;
+  }
+  if (!ready) return;   /* 读失败：toggle 保持 disabled，且不绑定 change */
+
+  toggleEl().addEventListener('change', async () => {
+    const t = toggleEl();
+    const next = t.checked;
+    t.disabled = true;              /* 切换期间禁用，防连点 */
+    paint(next);                    /* 乐观翻转视觉与状态文案 */
+    msgEl().textContent = '';
+    try {
+      await api.put('/api/system-config/daylock', { dayLockEnabled: next });
+      toast('设置已生效');
+      /* 成功后再实时读回写：以服务端生效值为准，而非客户端乐观值。 */
+      confirmed = await fetchDayLockEnabled().catch(() => next);
+      paint(confirmed);
+    } catch (e2) {
+      toast((e2 && e2.message) || '设置失败', 'error');
+      paint(confirmed);             /* 回滚 toggle 与状态文案 */
+      msgEl().textContent = '设置未保存，已恢复为上一次生效值，请重试。';
+    } finally {
+      t.disabled = false;
+    }
+  });
 }
 
 /* ---------- 部门管理 ---------- */

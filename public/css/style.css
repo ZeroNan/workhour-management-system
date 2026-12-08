@@ -260,3 +260,29 @@ td.warn{background:#fdeed6 !important;color:#b45309;font-weight:700}
 .kcard .kwho{font-weight:600;font-size:13px}
 .kcard .kcontent{color:var(--muted);font-size:12px;margin-top:2px;white-space:pre-wrap;word-break:break-word}
 .kcard .kh{color:var(--primary);font-size:12px;margin-top:2px}
+
+/* ---------- 系统设置：审核通过后禁止继续填报 · 开关 ---------- */
+.dl-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 14px;
+}
+.dl-switch input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+  transition: transform .15s ease, box-shadow .15s ease, opacity .15s ease;
+}
+.dl-switch input[type="checkbox"]:hover:not(:disabled) {
+  transform: scale(1.08);
+  box-shadow: 0 0 0 3px rgba(15,23,42,.12);
+}
+.dl-switch input[type="checkbox"]:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}

@@ -74,10 +74,12 @@ flowchart LR
 │   │   ├── users.js             # 人员 CRUD + 重置密码（admin）
 │   │   ├── timesheets.js        # 工时 CRUD/提交/日汇总/月度视图/全部工时
 │   │   ├── audit.js             # 审核列表/单条通过/退回/批量审核
-│   │   └── stats.js             # 按项目统计矩阵（渲染与导出共用）
+│   │   ├── stats.js             # 按项目统计矩阵（渲染与导出共用）
+│   │   └── systemConfig.js      # src/routes/systemConfig.js：系统配置读取/更新（daylock 开关：登录读、admin 写）
 │   ├── services/
 │   │   ├── timesheetService.js  # 状态机 transit()、日期校验、24h 校验、dayEditable
-│   │   └── statsService.js      # 统计矩阵计算（排除未来日期、异常记录单列）
+│   │   ├── statsService.js      # 统计矩阵计算（排除未来日期、异常记录单列）
+│   │   └── systemConfigService.js  # src/services/systemConfigService.js：全局开关实时读/写（零缓存、仅 '0' 判关闭、异常 fail-safe 到开启）
 │   └── utils/
 │       ├── date.js              # serverToday()（服务器时区）、日期比较/格式化
 │       ├── password.js          # scrypt hash/verify、失败计数、锁定判断
@@ -99,7 +101,8 @@ flowchart LR
 │       └── views-admin.js       # 基础数据管理 + 全部工时信息 + 按项目统计 + Excel 导出
 ├── scripts/
 │   ├── init.sql                 # MySQL 建库/建用户/建表 DDL + 演示数据（部署首步执行）
-│   └── backup.sh                # P1-4：每日 mysqldump 备份（保留 30 份）
+│   ├── backup.sh                # P1-4：每日 mysqldump 备份（保留 30 份）
+│   └── migrate-daylock.sql      # scripts/migrate-daylock.sql：可选 day_lock_after_approved 配置种子（缺失按开启处理，可直接上线）
 └── docs/
     ├── PRD-increment-v2.md
     ├── architecture-v2.md       # 本文档
@@ -297,7 +300,7 @@ scrypt$<N>$<r>$<p>$<saltHex>$<hashHex>
 |---|---|---|---|---|---|---|
 | 18 | GET | /api/timesheets | `?projectId&status&from&to&limit&offset&workType` | 本人记录 `[{id,projectId,projectName,date,hours,content,status,submitTime,auditTime,auditComment,workTypeId,workTypeName,workTypeDisabled}]`，按日期倒序；**响应始终为裸数组（分页开启亦不包 envelope）**；`workType` 可选（`''`/不传=全部、数字串=字典 id、`__unclassified__`=未分类），默认「全部」不追加任何类型 WHERE | 已登录（自动限定本人） | 401；400 VALIDATION_ERROR（`limit`/`offset` 非法、`workType` 参数非法） |
 | 19 | GET | /api/timesheets/all | `?deptId&projectId&userId&from&to&status&workType` | 全量记录（含 userName、deptName），每条新增 `workTypeId`/`workTypeName`/`workTypeDisabled`；`workType` 语义同 18 | admin | 401/403；400 VALIDATION_ERROR（`workType` 参数非法） |
-| 20 | GET | /api/timesheets/day-summary | `?date=YYYY-MM-DD` | `{date, total, editable, future}`；editable=当日无记录或有任一非 approved 记录 | 已登录 | 401 |
+| 20 | GET | /api/timesheets/day-summary | `?date=YYYY-MM-DD` | `{date, total, editable, future}`；editable=「能否新增 / 移入工时」，受全局开关 `day_lock_after_approved` 条件化（开关关闭时已全部 approved 的日期仍为 true）；approved 记录本身只读由 `update()` 状态机独立保证，与开关无关 | 已登录 | 401 |
 | 21 | POST | /api/timesheets | `{projectId, date, hours, content, submit?:bool, workTypeId?: number\|null}` | 201 `{record, dayTotal}`（record 含 3 个类型字段）；submit=true 时直接落为 submitted。`workTypeId` 三态：未传 / 显式 `null` → 落 NULL（兼容旧客户端、冒烟脚本、WPS）；传非「当前启用字典项」的值 → 400 `INVALID_WORK_TYPE` 不落库 | 已登录且为项目成员 | 401；403 NOT_MEMBER；**400 FUTURE_DATE（date > 服务器今天）**；400 VALIDATION_ERROR（hours≤0 或 >24、content 空、日期格式非法）；400 HOURS_EXCEEDED（当日合计 >24）；409 DAY_NOT_EDITABLE（当日已全部通过不可新增）；**400 INVALID_WORK_TYPE**（类型非法，校验在六步链之后，原有报错顺序不变） |
 | 22 | PUT | /api/timesheets/:id | 同 21 | `{record, dayTotal}`（record 含 3 个类型字段）；`workTypeId` 三态：未传→保持 `old.work_type_id` 不动、传 `null`→写 NULL、传合法 id→写入、非法→400 `INVALID_WORK_TYPE` | 本人（admin 不可代改，保持责任边界） | 404；**409 STATE_CONFLICT（status ∉ {draft, rejected}，如已被审核/他人并发修改）**；其余同 21 |
 | 23 | DELETE | /api/timesheets/:id | — | 204 | 本人 | 404；409 STATE_CONFLICT（仅 draft/rejected 可删） |
@@ -349,6 +352,13 @@ scrypt$<N>$<r>$<p>$<saltHex>$<hashHex>
 | 聚合口径 | 复用原有 `IN (...)` 聚合：成员行 = **统计范围**（单项目 / `projectIds` 子集 / 全部可见项目）内 `project_members` 并集 ∪ **该范围内项目负责人（`projects.owner_id`）** ∪ 记录中出现的人（三者去重；负责人无工时、也不在成员表时同样成行）；同一成员同日跨项目工时**累加为一行**；`totals`/`grand` 同口径（负责人 0 工时不影响合计）。**该口径与走哪条路径、是否多选无关** |
 | 命名 | **即使只选中一个项目，导出仍按汇总口径、`projectName` 恒为 `'全部项目'`、不标注具体项目名**（避免单/多选两套命名）；文件名与 sheet 名规则因此不受影响 |
 | 导出 | 仍为**一次请求 + 一个汇总文件**（表头、`全员合计` 末行、sheet 名 `项目统计`、文件名 `项目统计_{projectName}_{YYYY-MM}`、CSV 降级逻辑均不变），不逐项目分节、不新增项目列 |
+
+#### 系统配置（读：已登录；写：admin）
+
+| # | 方法 | 路径 | 入参 | 出参(200) | 权限 | 错误码 |
+|---|---|---|---|---|---|---|
+| 34 | GET | /api/system-config/daylock | — | `{dayLockEnabled:boolean}`（`true`=开启，保持原有「审核通过后禁止继续填报」限制；`false`=关闭，已通过日期仍可新增）；零缓存、每次实时读 | 已登录 | 401 |
+| 35 | PUT | /api/system-config/daylock | `{dayLockEnabled:boolean}` | `{dayLockEnabled:生效值}`（回写实际生效值）；仅 `'0'` 判关闭、其余值按开启处理，异常 fail-safe 到开启 | admin | 401/403；400 VALIDATION_ERROR（字段非 boolean） |
 
 ### 3.2 工时记录导出实现（前端分批导出）
 
@@ -580,6 +590,14 @@ export const api = {
 - Cookie：`HttpOnly` + `SameSite=Lax` + `Path=/`（内网 HTTP，不加 Secure）。
 - 密码 scrypt 加盐哈希；登录失败 5 次锁 10 分钟；重置密码后目标用户会话全失效。
 - XSS：沿用 v1 的 `esc()` 转义所有用户输入渲染，迁移时逐处保留，不得遗漏。
+
+### 7.7 全局开关（day_lock_after_approved）读取约定
+
+- **配置零缓存**：`src/services/systemConfigService.js` 每次校验 / 读取都实时查库，不做进程内缓存、不落 localStorage、不随登录态下发；前端 `util.js` 的 `fetchDayLockEnabled()` 同样零缓存、不吞网络异常（只防响应结构异常）。
+- **校验当下实时读**：写入侧（create / day-summary）在校验发生的那一刻读取开关值，避免跨请求缓存导致「刚切换却不生效」。
+- **仅 `'0'` 判关闭**：配置值只有字符串 `'0'` 视为关闭；`'1'`、空值、缺失、任何其它值一律按开启处理 —— 配置缺失按开启，升级后行为零变化。
+- **异常 fail-safe 到开启**：读取或解析异常时按「开启」处理（保持原有更严格的限制）；前端月度视图读失败不白屏，系统设置面板读失败显示可见错误并禁用 toggle，不静默显示「已开启」。
+- **边界**：开关只影响「该日能否新增 / 移入工时」；`approved` 记录本身始终只读，由 `update()` 状态机独立保证；WPS sync 写入路径不消费 `dayEditable`，本期不改动、零影响。
 
 ---
 

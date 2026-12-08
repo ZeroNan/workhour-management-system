@@ -326,3 +326,4 @@ server {
 
 ## 9. 变更记录
 - V1（2026-09-09）：新增 `/api/integrations/wps/sync` 及密钥管理接口、幂等/限流/日志、迁移脚本与本文档。
+- V1.1（daylock 迭代边界说明）：WPS sync 写入路径不消费 `dayEditable`（不经过「该日是否可新增」判定），本期不改动；全局开关 `day_lock_after_approved` 仅作用于 `POST /api/timesheets` 与 `GET /api/timesheets/day-summary` 的新增判定，对 WPS 同步零影响 —— 请求体 / 响应结构、API Key 鉴权、限流、幂等重放、审计日志、落库状态（待审核）全部不变。
