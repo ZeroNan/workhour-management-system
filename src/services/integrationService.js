@@ -9,6 +9,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import db from '../db.js';
 import { err } from '../utils/http.js';
 import { serverToday, nowStr, isValidDateStr } from '../utils/date.js';
+import { getEnabledWorkTypeIdByCode } from './workTypeService.js';
 
 const MAX_RECORDS = 500;
 
@@ -86,6 +87,17 @@ export async function syncWorkHours(apiKey, body, idempotencyKey) {
     }
     if (!proj) throw err('PROJECT_NOT_FOUND', '项目不存在，请确认 projectId 或 projectName', { project });
 
+    // 3a) 批次默认工时类型（V1.2 可选）：仅按启用字典 code 解析，非法 / 停用整批 422 拒绝。
+    const hasBatchType = Object.prototype.hasOwnProperty.call(body, 'workTypeCode');
+    let batchTypeId = null;
+    if (hasBatchType && body.workTypeCode !== null && body.workTypeCode !== '') {
+      const id = await getEnabledWorkTypeIdByCode(body.workTypeCode);
+      if (!id) throw err('INVALID_RECORD', '批次工时类型编码无效或已停用', {
+        errors: [{ index: 0, field: 'workTypeCode', message: `工时类型编码无效或已停用：${String(body.workTypeCode)}` }],
+      });
+      batchTypeId = id;
+    }
+
     // 3) 逐条解析 + 校验
     const errors = [];
     const parsed = [];
@@ -127,7 +139,21 @@ export async function syncWorkHours(apiKey, body, idempotencyKey) {
         continue;
       }
       const content = (typeof r.taskDesc === 'string' && r.taskDesc.trim()) ? r.taskDesc.trim() : '(WPS 同步)';
-      parsed.push({ userId: emp.id, deptId: emp.dept_id, date, hours: h, content, name: emp.name });
+      // 记录级覆盖批次默认：显式 null / '' 表示该条不分类（落 NULL）。
+      let recTypeId = batchTypeId;
+      if (Object.prototype.hasOwnProperty.call(r, 'workTypeCode')) {
+        const v = r.workTypeCode;
+        if (v === null || v === '') recTypeId = null;
+        else {
+          const id = await getEnabledWorkTypeIdByCode(v);
+          if (!id) {
+            errors.push({ index: idx, field: 'workTypeCode', message: `工时类型编码无效或已停用：${String(v)}` });
+            continue;
+          }
+          recTypeId = id;
+        }
+      }
+      parsed.push({ userId: emp.id, deptId: emp.dept_id, date, hours: h, content, name: emp.name, workTypeId: recTypeId });
       const k = `${emp.id}|${date}`;
       dailyTotals.set(k, (dailyTotals.get(k) || 0) + h);
     }
@@ -153,16 +179,16 @@ export async function syncWorkHours(apiKey, body, idempotencyKey) {
     }
 
     // 6) 入库（事务，状态 submitted）
-    // 说明：timesheets 新增可空列 work_type_id（DEFAULT NULL、无外键）；本路径是显式列名 INSERT，
-    //       不写入该列即自动落 NULL → 各列表 / 导出显示「未分类」，可被「未分类」筛出，集成契约不变。
+    // 说明：V1.2 起可选写入 work_type_id（按启用字典 code 解析），不传仍落 NULL 保持老脚本零变化；
+    //       非法 / 停用编码并入 errors[] 整批 422 拒绝、不落库；未分类仍可被「未分类」筛出，响应契约不变。
     const now = nowStr();
     const insertTs = db.prepare(
-      `INSERT INTO timesheets(user_id,dept_id,project_id,date,hours,content,status,submit_time,audit_time,auditor_id,audit_comment,created_at,updated_at)
-       VALUES (?,?,?,?,?,?, 'submitted',?,NULL,NULL,'',?,?)`,
+      `INSERT INTO timesheets(user_id,dept_id,project_id,date,hours,content,work_type_id,status,submit_time,audit_time,auditor_id,audit_comment,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?, 'submitted',?,NULL,NULL,'',?,?)`,
     );
     const ids = [];
     for (const p of parsed) {
-      const info = await insertTs.run(p.userId, p.deptId, proj.id, p.date, p.hours, p.content, now, now, now);
+      const info = await insertTs.run(p.userId, p.deptId, proj.id, p.date, p.hours, p.content, p.workTypeId, now, now, now);
       ids.push(info.lastInsertRowid);
       await db.prepare('INSERT IGNORE INTO project_members(project_id,user_id) VALUES (?,?)').run(proj.id, p.userId);
     }

@@ -337,7 +337,7 @@ scrypt$<N>$<r>$<p>$<saltHex>$<hashHex>
 |---|---|---|---|---|---|---|
 | 33 | GET | /api/work-types | — | **裸数组** `[{id,code,name,sortOrder,isDefault,enabled,deprecated}]`；返回全部启用项 + 已停用但仍有 `timesheets` 记录引用且标注 `deprecated=true` 的项，排序 `enabled DESC, sort_order, id`。前端由 `util.js` 的 `loadWorkTypes()` 登录后预取一次并内存缓存，失败不硬编码兜底 | 已登录（dev/pm/admin 填报与筛选均用） | 401；500 INTERNAL（字典表不存在＝未执行迁移，由 DBA 排查） |
 
-> **类型口径（18/19/21/22/25/30/32/33 通用）**：查询参数统一 `workType`（`''`/不传＝全部＝恒等筛选、不追加任何类型 WHERE；正整数串＝字典 id；`__unclassified__`＝未分类）；写入字段统一 `workTypeId`（number|null），哨兵与名称字符串不可写入。所有涉及类型的 SQL 统一 `LEFT JOIN work_types wt ON wt.id = t.work_type_id`，取 `wt.name AS work_type_name` / `wt.enabled AS work_type_enabled`；未分类判定 `t.work_type_id IS NULL OR wt.id IS NULL`，具体类型筛选带 `AND wt.id IS NOT NULL` 排除悬空引用，不加 `wt.enabled` 条件（停用项仍可筛）。POST 未传/传 null 落 NULL；PUT 未传保持原值、传 null 写 NULL；传非启用字典项值 → 400 `INVALID_WORK_TYPE` 不落库。状态流转、WPS sync、seed、审核列表均不改写类型。
+> **类型口径（18/19/21/22/25/30/32/33 通用）**：查询参数统一 `workType`（`''`/不传＝全部＝恒等筛选、不追加任何类型 WHERE；正整数串＝字典 id；`__unclassified__`＝未分类）；写入字段统一 `workTypeId`（number|null），哨兵与名称字符串不可写入。所有涉及类型的 SQL 统一 `LEFT JOIN work_types wt ON wt.id = t.work_type_id`，取 `wt.name AS work_type_name` / `wt.enabled AS work_type_enabled`；未分类判定 `t.work_type_id IS NULL OR wt.id IS NULL`，具体类型筛选带 `AND wt.id IS NOT NULL` 排除悬空引用，不加 `wt.enabled` 条件（停用项仍可筛）。POST 未传/传 null 落 NULL；PUT 未传保持原值、传 null 写 NULL；传非启用字典项值 → 400 `INVALID_WORK_TYPE` 不落库。状态流转、seed、审核列表不改写类型；WPS sync 自 V1.2 起支持可选 `workTypeCode`（按当前启用字典编码解析为字典 id 写入 `work_type_id`，不传仍落 NULL），详见 `docs/integration-wps.md`（V1.2）。
 
 **30 号接口：项目多选（`projectIds`）**
 

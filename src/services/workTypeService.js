@@ -73,3 +73,14 @@ export function buildWorkTypeFilter(raw) {
   // 不加 wt.enabled 条件：已停用字典项仍按其原 id 独立可筛（口径 a / f）。
   return { sql: ' AND t.work_type_id = ? AND wt.id IS NOT NULL', params: [id] };
 }
+
+/**
+ * WPS 同步专用：按稳定编码查当前启用字典项 id；未命中/停用返回 null（由调用方决定 422 语义）。
+ * 不复用 resolveEnabledWorkTypeId（会抛 400 INVALID_WORK_TYPE，破坏 WPS 整批 422 INVALID_RECORD 契约）。
+ * @param {unknown} code 稳定编码（dev / ops / mgmt）
+ * @returns {Promise<number|null>} 启用字典项 id，或 null
+ */
+export async function getEnabledWorkTypeIdByCode(code) {
+  const row = await db.prepare('SELECT id FROM work_types WHERE code = ? AND enabled = 1').get(String(code));
+  return row ? Number(row.id) : null;
+}

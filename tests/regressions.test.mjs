@@ -35,6 +35,8 @@ async function load(path, db, linkOverride) {
 function memoryDB() {
   const rows = [], idempotency = new Map(), locks = new Map(), context = new AsyncLocalStorage();
   const queryLog = [];
+  // V1.2：启用字典 code -> id；delete('ops') 可模拟停用，供新增用例验证 422。
+  const workTypes = new Map([['dev', 1], ['ops', 2], ['mgmt', 3]]);
   // 全局 daylock 开关在内存桩里用单个 value 模拟：'1'=ON，'0'=OFF，null=key 缺失。
   let cfgValue = '1';
   const cfgRow = () => cfgValue === null ? undefined : { value: cfgValue };
@@ -53,6 +55,10 @@ function memoryDB() {
     sql = sql.replace(/\s+/g, ' ').trim(); queryLog.push(sql);
     if (sql.startsWith('SELECT id FROM users') && sql.endsWith('FOR UPDATE')) { await lock('user:' + p[0]); return { id: p[0] }; }
     if (sql.startsWith('SELECT id FROM api_keys')) { await lock('key:' + p[0]); return { id: p[0] }; }
+    if (sql.startsWith('SELECT id FROM work_types')) {
+      const id = workTypes.get(String(p[0]));
+      return id ? { id } : undefined;
+    }
     if (sql.includes('FROM sync_idempotency')) return idempotency.get(p[0]);
     if (sql.startsWith('SELECT id,owner_id,name FROM projects')) return { id: 1, owner_id: 2, name: '项目' };
     if (sql.startsWith('SELECT id,name,dept_id FROM users')) return { id: 4, name: '员工', dept_id: 1 };
@@ -65,7 +71,7 @@ function memoryDB() {
     if (sql.startsWith('SELECT dept_id')) return { dept_id: 1 };
     if (sql.startsWith('INSERT INTO timesheets')) {
       // 桩按固定下标解析参数：新增 work_type_id 列后 status 由 p[6] 顺延到 p[7]（WPS sync 的 INSERT 仍写死 'submitted'，走前一分支不受影响）。
-      const r = { id: rows.length + 1, user_id: p[0], dept_id: p[1], project_id: p[2], date: p[3], hours: p[4], content: p[5], status: sql.includes("'submitted'") ? 'submitted' : p[7] };
+      const r = { id: rows.length + 1, user_id: p[0], dept_id: p[1], project_id: p[2], date: p[3], hours: p[4], content: p[5], work_type_id: p[6] ?? null, status: sql.includes("'submitted'") ? 'submitted' : p[7] };
       rows.push(r); return { lastInsertRowid: r.id, changes: 1 };
     }
     if (sql.startsWith('INSERT IGNORE')) return { changes: 1 };
@@ -93,7 +99,7 @@ function memoryDB() {
     }
     throw Error('Unhandled ' + kind + ': ' + sql);
   }
-  return { rows, queryLog, cfg: { set v(x) { cfgValue = x; }, get v() { return cfgValue; } },
+  return { rows, queryLog, wtCodes: workTypes, cfg: { set v(x) { cfgValue = x; }, get v() { return cfgValue; } },
     prepare: sql => Object.fromEntries(['get', 'all', 'run'].map(kind => [kind, (...p) => query(sql, p, kind)])),
     transaction: fn => (...args) => context.run({ keys: new Set(), releases: [] }, async () => {
       try { return await fn(...args); } finally { context.getStore().releases.reverse().forEach(r => r()); }
@@ -650,4 +656,452 @@ test('T05-10 系统设置面板 renderSystemTab：读失败禁用 toggle、即�
     assert.equal(p.toggle.checked, true, 'PUT 失败回滚到服务端已确认值');
     assert.match(p.els['#dl-msg'].textContent, /设置未保存/);
   }
+});
+
+/* ===================== V1.2 · WPS 同步可选工时类型（批次 A 新增；既有 19 例零改动） ===================== */
+/** 复用文件顶部的 batch / payload 常量，日期口径与现网用例保持一致。 */
+const wpsBody = (o = {}) => ({ ...batch, ...o });
+
+test('V1.2-1 不传任何类型字段：落 NULL 未分类，accepted 与响应结构不变', async () => {
+  const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+  const res = await svc.syncWorkHours({ id: 1 }, batch, 'v12-none');
+  assert.equal(res.code, 'OK');
+  assert.equal(res.accepted, 1);
+  assert.equal(res.duplicate, false);
+  assert.equal(db.rows.length, 1);
+  assert.equal(db.rows[0].work_type_id, null);
+  assert.equal(db.rows[0].status, 'submitted');
+});
+
+test('V1.2-2 批次级 workTypeCode 作为整批默认类型', async () => {
+  const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+  const body = wpsBody({ workTypeCode: 'dev', records: [
+    { username: 'dev1', date: payload.date, hours: 3 },
+    { username: 'dev1', date: payload.date, hours: 4 },
+  ] });
+  const res = await svc.syncWorkHours({ id: 1 }, body, 'v12-batch');
+  assert.equal(res.accepted, 2);
+  assert.equal(db.rows.length, 2);
+  assert.ok(db.rows.every(r => r.work_type_id === 1), '所有行继承批次默认 dev=1');
+});
+
+test('V1.2-3 记录级覆盖批次默认：ops / 显式 null / 空串', async () => {
+  const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+  const body = wpsBody({ workTypeCode: 'dev', records: [
+    { username: 'dev1', date: payload.date, hours: 1 },
+    { username: 'dev1', date: payload.date, hours: 1, workTypeCode: 'ops' },
+    { username: 'dev1', date: payload.date, hours: 1, workTypeCode: null },
+    { username: 'dev1', date: payload.date, hours: 1, workTypeCode: '' },
+  ] });
+  const res = await svc.syncWorkHours({ id: 1 }, body, 'v12-record');
+  assert.equal(res.accepted, 4);
+  assert.deepEqual(db.rows.map(r => r.work_type_id), [1, 2, null, null]);
+});
+
+test('V1.2-4 非法 / 停用编码：整批 422 INVALID_RECORD，errors 指向 workTypeCode，不落库', async () => {
+  for (const [label, setup, code] of [
+    ['非法 code', () => {}, 'nope'],
+    ['停用 code', db => db.wtCodes.delete('ops'), 'ops'],
+  ]) {
+    const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+    setup(db);
+    const body = wpsBody({ records: [{ ...batch.records[0], workTypeCode: code }] });
+    await assert.rejects(svc.syncWorkHours({ id: 1 }, body, 'v12-bad-' + label), e => {
+      assert.equal(e.code, 'INVALID_RECORD', label);
+      assert.equal(e.status, 422, label);
+      assert.equal(e.details.errors[0].field, 'workTypeCode', label);
+      assert.equal(e.details.errors[0].index, 1, label);
+      return true;
+    });
+    assert.equal(db.rows.length, 0, label + ' 整批拒绝不落库');
+  }
+});
+
+test('V1.2-5 幂等：同一 Idempotency-Key 改 workTypeCode 触发 IDEMPOTENCY_CONFLICT', async () => {
+  const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+  await svc.syncWorkHours({ id: 1 }, batch, 'v12-idem');
+  await assert.rejects(
+    svc.syncWorkHours({ id: 1 }, wpsBody({ workTypeCode: 'dev' }), 'v12-idem'),
+    { code: 'IDEMPOTENCY_CONFLICT' });
+  assert.equal(db.rows.length, 1, '新字段纳入 bodyHash，重放前即拦截，不重复落库');
+});
+
+test('V1.2-6 批次级非法编码：422 INVALID_RECORD 且不落库', async () => {
+  const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+  await assert.rejects(svc.syncWorkHours({ id: 1 }, wpsBody({ workTypeCode: 'nope' }), 'v12-batch-bad'), e => {
+    assert.equal(e.code, 'INVALID_RECORD');
+    assert.equal(e.status, 422);
+    assert.equal(e.details.errors[0].index, 0);
+    assert.equal(e.details.errors[0].field, 'workTypeCode');
+    return true;
+  });
+  assert.equal(db.rows.length, 0);
+});
+
+test('V1.2-7 批次级 null / 空串视为未分类，记录级仍可覆盖为有效字典项', async () => {
+  for (const v of [null, '']) {
+    const db = memoryDB(), svc = await load('src/services/integrationService.js', db);
+    const body = wpsBody({ workTypeCode: v, records: [
+      { ...batch.records[0], hours: 1 },
+      { ...batch.records[0], hours: 1, workTypeCode: 'mgmt' },
+    ] });
+    const res = await svc.syncWorkHours({ id: 1 }, body, 'v12-empty-' + String(v));
+    assert.equal(res.accepted, 2);
+    assert.deepEqual(db.rows.map(r => r.work_type_id), [null, 3]);
+  }
+});
+
+/* ===================== QA 独立验证 · WPS V1.2（追加；既有 26 例断言与语义一律不改） ===================== */
+/* 与工程师用例不同的组合：自定义 qaBody / 多记录 / 不同 Key，覆盖老脚本零变化、混合覆盖、
+   停用与非法（含字典 id / 名称）、原子性、幂等三边界、既有护栏正交性、字典解析矩阵；
+   末尾 QA-D* 为文档 / 源码文本契约断言。 */
+const QA_DAY = payload.date;                  // '2026-01-12' < serverToday()（2026-12-11）
+const QA_FUTURE = '2099-12-31';
+const qaRec = (o = {}) => ({ username: 'qaUser', date: QA_DAY, hours: 2, ...o });
+const qaBody = (o = {}) => ({ project: { projectId: 1 }, records: [qaRec()], ...o });
+const qaLoad = db => load('src/services/integrationService.js', db);
+const expectWorkType422 = (promise, check) => assert.rejects(promise, e => {
+  assert.equal(e.code, 'INVALID_RECORD');
+  assert.equal(e.status, 422);
+  assert.equal(e.details.errors[0].field, 'workTypeCode');
+  if (check) check(e);
+  return true;
+});
+
+test('QA-1 老脚本零变化：响应 7 字段逐字段与 V1 一致，work_type_id 落 NULL', async () => {
+  const db = memoryDB(), svc = await qaLoad(db);
+  const body = { project: { projectId: 1 }, records: [
+    { username: 'qaA', date: QA_DAY, hours: 3, taskDesc: '甲' },
+    { username: 'qaB', date: QA_DAY, hours: 4 },
+  ] };
+  assert.ok(!('workTypeCode' in body) && !body.records.some(r => 'workTypeCode' in r), '请求体完全不含类型字段');
+  const res = await svc.syncWorkHours({ id: 7 }, body, 'qa-legacy-1');
+  assert.equal(res.code, 'OK');
+  assert.equal(res.accepted, 2);
+  assert.deepEqual(res.timesheetIds, [1, 2]);
+  assert.equal(res.idempotencyKey, 'qa-legacy-1');
+  assert.equal(res.duplicate, false);
+  assert.equal(res.projectId, 1);
+  assert.equal(res.projectName, '项目');
+  assert.deepEqual(Object.keys(res),
+    ['code', 'accepted', 'timesheetIds', 'idempotencyKey', 'duplicate', 'projectId', 'projectName'],
+    'V1 响应字段集合与顺序零变化');
+  assert.equal(db.rows.length, 2);
+  assert.ok(db.rows.every(r => r.work_type_id === null), '不传任何类型 → NULL');
+  assert.ok(db.rows.every(r => r.status === 'submitted'));
+});
+
+test('QA-2 批次 dev + 记录级「不写 / ops / null」三行逐行核对；另测记录级空串', async () => {
+  {
+    const db = memoryDB(), svc = await qaLoad(db);
+    const body = qaBody({ workTypeCode: 'dev', records: [
+      qaRec({ hours: 1 }),                        // 继承批次默认 dev=1
+      qaRec({ hours: 1, workTypeCode: 'ops' }),   // 记录级覆盖 =2
+      qaRec({ hours: 1, workTypeCode: null }),    // 显式未分类 =null
+    ] });
+    const res = await svc.syncWorkHours({ id: 1 }, body, 'qa-mix-1');
+    assert.equal(res.accepted, 3);
+    assert.deepEqual(db.rows.map(r => r.work_type_id), [1, 2, null]);
+  }
+  {
+    const db = memoryDB(), svc = await qaLoad(db);
+    const body = qaBody({ workTypeCode: 'mgmt', records: [
+      qaRec({ hours: 1, workTypeCode: '' }),   // 空串 = null
+      qaRec({ hours: 1 }),                    // 继承 mgmt=3
+    ] });
+    await svc.syncWorkHours({ id: 1 }, body, 'qa-mix-2');
+    assert.deepEqual(db.rows.map(r => r.work_type_id), [null, 3]);
+  }
+});
+
+test('QA-3 停用 / 非法 / 数字 id / 名称：记录级与批次级均 422 整批拒绝、零落库', async () => {
+  const cases = [
+    ['停用 ops', db => db.wtCodes.delete('ops'), 'ops'],
+    ['未知编码', () => {}, 'nope'],
+    ['数字字典 id', () => {}, 1],
+    ['中文名称', () => {}, '研发'],
+  ];
+  for (const [label, mutate, v] of cases) {
+    const db = memoryDB(), svc = await qaLoad(db);
+    mutate(db);
+    await expectWorkType422(
+      svc.syncWorkHours({ id: 1 }, qaBody({ records: [qaRec({ workTypeCode: v })] }), 'qa-recbad-' + label),
+      e => assert.equal(e.details.errors[0].index, 1, label));
+    assert.equal(db.rows.length, 0, label + ' 记录级不落库');
+    assert.ok(!db.queryLog.some(s => s.startsWith('INSERT INTO timesheets')), label);
+  }
+  for (const [label, mutate, v] of cases) {
+    const db = memoryDB(), svc = await qaLoad(db);
+    mutate(db);
+    await expectWorkType422(
+      svc.syncWorkHours({ id: 1 }, qaBody({ workTypeCode: v }), 'qa-batchbad-' + label),
+      e => assert.equal(e.details.errors[0].index, 0, label));
+    assert.equal(db.rows.length, 0, label + ' 批次级不落库');
+    assert.ok(!db.queryLog.some(s => s.startsWith('INSERT INTO timesheets')), label);
+  }
+});
+
+test('QA-4 原子性：前 2 条合法 + 第 3 条非法 → 整批不落库，project_members 与幂等记录均不写', async () => {
+  const db = memoryDB(), svc = await qaLoad(db);
+  const body = qaBody({ workTypeCode: 'dev', records: [
+    qaRec({ hours: 1 }),
+    qaRec({ hours: 1, workTypeCode: 'ops' }),
+    qaRec({ hours: 1, workTypeCode: 'nope' }),
+  ] });
+  await expectWorkType422(svc.syncWorkHours({ id: 1 }, body, 'qa-atomic'), e => {
+    assert.equal(e.details.errors.length, 1);
+    assert.equal(e.details.errors[0].index, 3, '前两条已通过校验，卡在第 3 条');
+  });
+  assert.equal(db.rows.length, 0, '含 2 条合法记录也不落库');
+  assert.ok(!db.queryLog.some(s => s.startsWith('INSERT INTO timesheets')));
+  assert.ok(!db.queryLog.some(s => s.startsWith('INSERT IGNORE INTO project_members')), 'project_members 亦不写');
+  assert.ok(!db.queryLog.some(s => s.startsWith('INSERT INTO sync_idempotency')), '纯 422 不占用幂等 Key');
+});
+
+test('QA-5 幂等边界：纯 422 可沿用原 Key / 已成功绑定换类型 409 / 同内容重放 duplicate', async () => {
+  // ① 纯 422 → 修正编码后沿用同一 Key 成功（duplicate=false → 路由 201）
+  {
+    const db = memoryDB(), svc = await qaLoad(db), key = 'qa-idem-reuse';
+    await expectWorkType422(svc.syncWorkHours({ id: 1 }, qaBody({ records: [qaRec({ workTypeCode: 'nope' })] }), key));
+    assert.ok(!db.queryLog.some(s => s.startsWith('INSERT INTO sync_idempotency')), '422 不写幂等记录');
+    db.queryLog.length = 0;
+    const res = await svc.syncWorkHours({ id: 1 }, qaBody({ records: [qaRec({ workTypeCode: 'dev' })] }), key);
+    assert.equal(res.code, 'OK');
+    assert.equal(res.duplicate, false, 'false → 路由返回 201');
+    assert.equal(res.idempotencyKey, key);
+    assert.equal(db.rows.length, 1, '只落 1 批');
+    assert.equal(db.rows[0].work_type_id, 1);
+    assert.ok(db.queryLog.some(s => s.startsWith('INSERT INTO sync_idempotency')), '仅成功时写幂等记录');
+  }
+  // ② 已成功绑定某 Key 后换 workTypeCode → 409 IDEMPOTENCY_CONFLICT
+  {
+    const db = memoryDB(), svc = await qaLoad(db), key = 'qa-idem-conflict';
+    await svc.syncWorkHours({ id: 1 }, qaBody({ records: [qaRec({ hours: 5 })] }), key);
+    await assert.rejects(
+      svc.syncWorkHours({ id: 1 }, qaBody({ workTypeCode: 'dev', records: [qaRec({ hours: 5 })] }), key),
+      e => { assert.equal(e.code, 'IDEMPOTENCY_CONFLICT'); assert.equal(e.status, 409); return true; });
+    assert.equal(db.rows.length, 1, '409 不重复入库');
+  }
+  // ③ 同 Key 同内容重放 → duplicate:true、不重复入库
+  {
+    const db = memoryDB(), svc = await qaLoad(db), key = 'qa-idem-replay';
+    const body = qaBody({ workTypeCode: 'ops', records: [qaRec({ hours: 2, taskDesc: '重放' })] });
+    const first = await svc.syncWorkHours({ id: 1 }, body, key);
+    const replay = await svc.syncWorkHours({ id: 1 }, body, key);
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.accepted, first.accepted);
+    assert.deepEqual(replay.timesheetIds, first.timesheetIds);
+    assert.equal(replay.idempotencyKey, key);
+    assert.equal(db.rows.length, 1);
+    assert.equal(db.rows[0].work_type_id, 2);
+  }
+});
+
+test('QA-6 既有护栏未破：24h / 未来日期 / project_members / submitted 与类型字段正交', async () => {
+  // 24h 合计超限（带与不带 workTypeCode 都拦截）
+  for (const withType of [false, true]) {
+    const db = memoryDB(), svc = await qaLoad(db);
+    const body = qaBody({ ...(withType ? { workTypeCode: 'dev' } : {}),
+      records: [qaRec({ hours: 10 }), qaRec({ hours: 10 }), qaRec({ hours: 10 })] });
+    await assert.rejects(svc.syncWorkHours({ id: 1 }, body, 'qa-24h-' + withType), e => {
+      assert.equal(e.code, 'HOURS_EXCEEDED'); assert.equal(e.status, 400); return true;
+    });
+    assert.equal(db.rows.length, 0);
+  }
+  // 未来日期仍校验（WPS 路径走 errors[].field='date' → 422 INVALID_RECORD）
+  {
+    const db = memoryDB(), svc = await qaLoad(db);
+    await assert.rejects(
+      svc.syncWorkHours({ id: 1 }, qaBody({ workTypeCode: 'ops', records: [qaRec({ date: QA_FUTURE })] }), 'qa-future'),
+      e => { assert.equal(e.code, 'INVALID_RECORD'); assert.equal(e.details.errors[0].field, 'date'); return true; });
+    assert.equal(db.rows.length, 0);
+  }
+  // 成功路径：project_members 仍写、状态仍 submitted
+  {
+    const db = memoryDB(), svc = await qaLoad(db);
+    await svc.syncWorkHours({ id: 1 }, qaBody({ workTypeCode: 'dev' }), 'qa-members');
+    assert.ok(db.queryLog.some(s => s.startsWith('INSERT IGNORE INTO project_members')));
+    assert.equal(db.rows[0].status, 'submitted');
+  }
+  // 正交性：带类型 vs 不带类型，逐行除 work_type_id 外所有字段完全一致
+  {
+    const A = { db: memoryDB() }, B = { db: memoryDB() };
+    A.svc = await qaLoad(A.db); B.svc = await qaLoad(B.db);
+    const records = () => [
+      { username: 'qaA', date: QA_DAY, hours: 5.5, taskDesc: '独立任务' },
+      { username: 'qaB', date: QA_DAY, hours: 2 },
+    ];
+    await A.svc.syncWorkHours({ id: 9 }, qaBody({ records: records() }), 'qa-orth-A');
+    await B.svc.syncWorkHours({ id: 9 }, qaBody({ workTypeCode: 'mgmt', records: records() }), 'qa-orth-B');
+    assert.deepEqual(B.db.rows.map(r => r.work_type_id), [3, 3]);
+    for (let i = 0; i < 2; i++) {
+      const { work_type_id: _a, ...plain } = A.db.rows[i];
+      const { work_type_id: _b, ...typed } = B.db.rows[i];
+      assert.deepEqual(typed, plain, 'date/hours/content/user_id/project_id/status 不受类型影响');
+    }
+    assert.equal(B.db.rows[0].content, '独立任务');
+    assert.equal(B.db.rows[1].content, '(WPS 同步)');
+  }
+});
+
+test('QA-7 getEnabledWorkTypeIdByCode 返回矩阵 + 字典 SQL 参数化', async () => {
+  const db = memoryDB(), calls = [], orig = db.prepare;
+  db.prepare = sql => {
+    const stmt = orig(sql);
+    return sql.includes('FROM work_types')
+      ? { ...stmt, get: async (...p) => { calls.push({ sql, p }); return stmt.get(...p); } }
+      : stmt;
+  };
+  const wt = await load('src/services/workTypeService.js', db);
+  assert.equal(await wt.getEnabledWorkTypeIdByCode('dev'), 1);
+  assert.equal(await wt.getEnabledWorkTypeIdByCode('ops'), 2);
+  assert.equal(await wt.getEnabledWorkTypeIdByCode('mgmt'), 3);
+  assert.equal(await wt.getEnabledWorkTypeIdByCode('nope'), null, '未知编码 → null');
+  assert.equal(await wt.getEnabledWorkTypeIdByCode(1), null, '数字（字典 id 不支持）→ null');
+  assert.equal(await wt.getEnabledWorkTypeIdByCode('研发'), null, '名称 → null');
+  db.wtCodes.delete('ops');
+  assert.equal(await wt.getEnabledWorkTypeIdByCode('ops'), null, '停用 → null');
+  assert.equal(calls.length, 7);
+  assert.ok(calls.every(c => c.sql === 'SELECT id FROM work_types WHERE code = ? AND enabled = 1'),
+    'SQL 固定且参数化，无字符串拼接');
+  assert.ok(calls.every(c => c.p.length === 1 && typeof c.p[0] === 'string'), '入参恒为 1 个字符串');
+  assert.deepEqual(calls.slice(0, 6).map(c => c.p[0]), ['dev', 'ops', 'mgmt', 'nope', '1', '研发']);
+  assert.equal(calls[6].p[0], 'ops');
+});
+
+/* ---------- QA 独立 · 文档 / 源码文本契约断言 ---------- */
+const qaRead = p => readFile(new URL('../' + p, import.meta.url), 'utf8');
+const fence = (doc, from, lang = 'json') => {
+  const s = doc.indexOf('```' + lang, doc.indexOf(from));
+  const e = doc.indexOf('```', s + 3 + lang.length);
+  return doc.slice(s + 3 + lang.length, e).trim();
+};
+
+test('QA-D1 integration-wps.md：V1.2 标题、字段表、示例 JSON 可解析、§9 版本、无过时结论', async () => {
+  const doc = await qaRead('docs/integration-wps.md');
+  assert.match(doc.split('\n')[0], /（V1\.2）/, '标题 V1.2');
+  assert.ok(doc.includes('| `workTypeCode` | string | 否 |'), '批次级字段行');
+  assert.ok(doc.includes('| `records[].workTypeCode` | string \\| null | 否 |'), '记录级字段行');
+  const ft = doc.slice(doc.indexOf('**字段定义**'), doc.indexOf('**工时类型（V1.2）'));
+  assert.ok(['`dev`', '`ops`', '`mgmt`'].every(x => ft.includes(x)), '字段表列出 3 个稳定编码');
+  assert.match(ft, /显式 `null` 或 `""`/);
+  assert.match(ft, /422/);
+  // §3.2 请求体 JSON 可解析，且批次 / 记录级字段落位正确
+  const req = JSON.parse(fence(doc, '### 3.2 请求体（JSON）'));
+  assert.equal(req.workTypeCode, 'dev');
+  assert.equal(req.records[1].workTypeCode, 'ops');
+  assert.equal(req.records[0].workTypeCode, undefined, '首条继承批次默认');
+  assert.equal(req.records[2].workTypeCode, undefined);
+  // §3.3 / §3.4 / §3.5 响应示例的 JSON 对象部分亦可解析
+  for (const marker of ['### 3.3 成功响应（首次写入）', '### 3.4 成功响应（幂等重放）', '### 3.5 失败响应']) {
+    const raw = fence(doc, marker);
+    assert.doesNotThrow(() => JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)), marker + ' 可解析');
+  }
+  // §9：V1.2 新增且 V1 / V1.1 保留
+  assert.match(doc, /- V1\.2（2026-12-11）：/);
+  assert.match(doc, /- V1（2026-09-09）：/);
+  assert.match(doc, /- V1\.1（daylock 迭代边界说明）：/);
+  // 全文无过时结论
+  for (const stale of ['不改对接契约', '本同步接口**不新增字段', '接口不新增字段', 'WPS sync 不改写类型']) {
+    assert.ok(!doc.includes(stale), '过时结论残留: ' + stale);
+  }
+  // §4 错误码表未把 INVALID_WORK_TYPE 引入 WPS 路径，且明确「不新增独立错误码」
+  const sec4 = doc.slice(doc.indexOf('## 4. 错误码说明'), doc.indexOf('## 5.'));
+  assert.ok(!sec4.includes('INVALID_WORK_TYPE'), 'WPS 错误码表不出现 INVALID_WORK_TYPE');
+  assert.match(sec4, /本期\*\*不新增\*\*独立错误码/);
+  assert.match(sec4, /422 `INVALID_RECORD`/);
+});
+
+test('QA-D2 §5.1 VBA 拼接按 VBA 规则（"" → "）还原后可 JSON.parse，含 V1.2 workTypeCode 行', async () => {
+  const vb = fence(await qaRead('docs/integration-wps.md'), '### 5.1 VBA 宏（WPS 表格）', 'vb');
+  const lines = vb.split('\n');
+  const start = lines.findIndex(l => l.trim().startsWith('body = '));
+  const end = lines.findIndex((l, i) => i > start && l.includes('Join(arr'));
+  assert.ok(start >= 0 && end > start, '定位到 body 拼接段');
+  const seg = lines.slice(start, end + 1);
+  assert.equal(seg.length, 4, 'V1.2 body 拼接共 4 行（含新增 workTypeCode 行）');
+  const parts = [], litRe = /"((?:[^"]|"")*)"/g;
+  for (let i = 0; i < seg.length; i++) {
+    const lits = [...seg[i].matchAll(litRe)].map(m => m[1].replace(/""/g, '"'));
+    if (i === seg.length - 1) {
+      assert.equal(lits.length, 3, '末行 = 前缀 + Join 分隔符 + 后缀');
+      assert.equal(lits[1], ',', 'Join 分隔符为逗号');
+      parts.push(lits[0], JSON.stringify({ employeeNo: 'E1001', date: '2026-09-08', hours: 8, taskDesc: '示例' }), lits[2]);
+    } else parts.push(...lits);
+  }
+  assert.ok(parts.some(p => p.includes('"workTypeCode":"dev"')), '新增行按 VBA 规则还原出合法字段');
+  const body = JSON.parse(parts.join(''));
+  assert.equal(body.workTypeCode, 'dev');
+  assert.equal(body.project.projectId, 12);
+  assert.equal(body.records.length, 1);
+  assert.equal(body.records[0].hours, 8);
+});
+
+test('QA-D3 §4 / Q9 / §9 幂等口径一致，且与源码「仅成功时写幂等」相符', async () => {
+  const doc = await qaRead('docs/integration-wps.md');
+  const src = await qaRead('src/services/integrationService.js');
+  const sec4 = doc.slice(doc.indexOf('## 4. 错误码说明'), doc.indexOf('## 5.'));
+  const q9 = doc.slice(doc.indexOf('**Q9：'), doc.indexOf('## 9. 变更记录'));
+  const sec9 = doc.slice(doc.indexOf('## 9. 变更记录'));
+  assert.match(sec4, /幂等 Key 可不变/);
+  assert.match(sec4, /见 §8 Q9/);
+  assert.match(q9, /仅在成功返回前才写入 `sync_idempotency`/);
+  assert.match(q9, /修正编码后重发\*\*可沿用原 `Idempotency-Key`\*\*/);
+  assert.match(q9, /仅当该 Key 此前已成功绑定过某个请求体时/);
+  assert.match(q9, /409 `IDEMPOTENCY_CONFLICT`/);
+  assert.match(sec9, /纯 422 失败不占用 Key、修正后可沿用原 Key/);
+  assert.match(sec9, /已成功绑定过请求时，换类型编码 → 409 `IDEMPOTENCY_CONFLICT`/);
+  // 源码事实：幂等写入在 response 构造之后、return 之前；422 抛错点早于幂等写入
+  const iResp = src.indexOf('const response = {'), iIdem = src.indexOf('INSERT INTO sync_idempotency(idem_key'), iRet = src.indexOf('return response;');
+  assert.ok(iResp > 0 && iIdem > iResp && iRet > iIdem, '仅成功返回前写 sync_idempotency');
+  assert.ok(src.indexOf("throw err('INVALID_RECORD'") < iIdem, '422 早于幂等写入 → 回滚不占用 Key');
+  assert.ok(src.indexOf("throw err('IDEMPOTENCY_CONFLICT'") < src.indexOf('// 2) 解析项目'), '409 重放检查在业务校验前');
+});
+
+test('QA-D4 architecture-v2.md:340 / CHANGELOG.md 口径 + 源码未改清单文本断言', async () => {
+  const archLines = (await qaRead('docs/architecture-v2.md')).split('\n');
+  const idx = archLines.findIndex(l => l.includes('**类型口径（'));
+  assert.equal(idx + 1, 340, '类型口径段位于 :340');
+  const line340 = archLines[idx];
+  assert.match(line340, /WPS sync 自 V1\.2 起支持可选 `workTypeCode`/);
+  assert.match(line340, /不传仍落 NULL/);
+  assert.match(line340, /详见 `docs\/integration-wps\.md`（V1\.2）/);
+  assert.ok(!line340.includes('WPS sync、seed、审核列表均不改写类型'), '旧「WPS sync 不改写类型」结论已移除');
+  const ch = await qaRead('CHANGELOG.md');
+  assert.match(ch, /WPS 同步接口 V1\.2 支持可选 `workTypeCode`/);
+  assert.match(ch, /对接文档 `docs\/integration-wps\.md` 升级 V1\.2/);
+  assert.ok(!/换内容.{0,8}必.{0,8}409/.test(ch), '无「换内容必 409」绝对化表述');
+  // workTypeService 既有导出零改动（仅末尾追加 1 个导出）
+  const wt = await qaRead('src/services/workTypeService.js');
+  for (const sig of ['export async function listWorkTypes()', 'export async function resolveEnabledWorkTypeId(v)',
+    'export function buildWorkTypeFilter(raw)', 'export async function getEnabledWorkTypeIdByCode(code)']) {
+    assert.ok(wt.includes(sig), '既有导出存在: ' + sig);
+  }
+  assert.equal((wt.match(/export (async )?function/g) || []).length, 4, '既有 3 个导出 + 新增 1 个');
+  // integrationService：响应对象 / 锁 / 24h / project_members / submitted 未改；INSERT 列序与参数新增列
+  const src = await qaRead('src/services/integrationService.js');
+  assert.match(src, /const response = \{\s*code: 'OK', accepted: ids\.length, timesheetIds: ids,\s*idempotencyKey: idempotencyKey \|\| null, duplicate: false,\s*projectId: proj\.id, projectName: proj\.name,\s*\};/);
+  assert.match(src, /SELECT id FROM api_keys WHERE id = \? FOR UPDATE/);
+  assert.match(src, /SELECT id FROM users WHERE id = \? FOR UPDATE/);
+  assert.match(src, /INSERT IGNORE INTO project_members\(project_id,user_id\)/);
+  assert.match(src, /'submitted'/);
+  assert.match(src, /throw err\('HOURS_EXCEEDED'/);
+  assert.match(src, /INSERT INTO timesheets\(user_id,dept_id,project_id,date,hours,content,work_type_id,status,/);
+  assert.match(src, /insertTs\.run\(p\.userId, p\.deptId, proj\.id, p\.date, p\.hours, p\.content, p\.workTypeId, now, now, now\)/);
+  assert.ok(!src.includes('INVALID_WORK_TYPE'), 'WPS 路径不引入 INVALID_WORK_TYPE');
+  const route = await qaRead('src/routes/integration.js');
+  assert.match(route, /const status = result\.duplicate \? 200 : 201/);
+  assert.match(route, /data: result/);
+});
+
+test('QA-D5 已知文档瑕疵观察（信息性，V1 既有、非 V1.2 引入、不阻塞验收）', async () => {
+  const vb = fence(await qaRead('docs/integration-wps.md'), '### 5.1 VBA 宏（WPS 表格）', 'vb');
+  const arrLine = vb.split('\n').find(l => l.includes('arr(n) ='));
+  const wtLine = vb.split('\n').find(l => l.includes('"""workTypeCode"'));
+  // arr(n) 记录拼接沿用 V1 的 JS 风格 \" 转义（VBA 不认），严格按 VBA 还原会带反斜杠；
+  // V1.2 新增的 workTypeCode 行使用标准 "" 转义，合法（见 QA-D2）。
+  assert.ok(arrLine.includes('\\"'), 'V1 既有 arr 拼接含 \\" 写法');
+  assert.ok(!wtLine.includes('\\"'), 'V1.2 新增行使用标准 VBA "" 转义');
+  // CHANGELOG Fixed 节 V1 既有条目「同 Key 不同内容返回 409」未加限定，属历史机制描述
+  assert.match(await qaRead('CHANGELOG.md'), /幂等重放前移到业务校验之前/);
 });
