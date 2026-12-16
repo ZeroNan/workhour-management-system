@@ -2,10 +2,10 @@
 # =============================================================================
 # 工时管理系统 · 合同管理模块发版脚本（单文件 / 自包含，不动通用 deploy.sh）
 #
-# 【为什么不用 scripts/deploy/deploy.sh】
-#   该通用脚本的 rsync 带 --delete 但【未排除 data/】，直接执行会删除服务器上的
-#   data/contracts/ 附件目录（上线前置风险，见交付说明）。本脚本显式 --exclude data/，
-#   并把 DB 迁移、附件目录赋权纳入固定顺序，不触碰 deploy.sh 的他人未提交改动。
+# 【为什么仍建议用本脚本发版合同模块】
+#   通用 deploy.sh 已于 2026-12-16 补齐 --exclude data/，不会再删服务器附件；
+#   但合同模块上线还需 DB 迁移、附件目录赋权与固定顺序校验，本脚本把这些纳入一键流程，
+#   并显式 --exclude data/ 双保险，不修改 deploy.sh。
 #
 # 【发版顺序（不可调换）】
 #   0. precheck  只读预检（脚本语法 / 迁移幂等文本 / 本地测试 / 生产表基线 / SSH）
@@ -127,8 +127,14 @@ deploy_code() {
   "${SSH_CMD[@]}" "mkdir -p /opt/backups && tar czf /opt/backups/workhour-contract-bak-$STAMP.tar.gz -C /opt workhour --exclude=workhour/node_modules 2>/dev/null || true"
 
   echo "==> [2b] 代码发布（--delete + --exclude data/，保护服务器附件目录）"
+  # 与历史发版脚本口径一致：内部迭代/QA/安全评估文档、工作区数据、历史发版脚本不上生产目录。
   rsync -avz --delete \
     --exclude data/ --exclude node_modules --exclude .env --exclude .git --exclude '*.log' \
+    --exclude '.workbuddy/' --exclude '.DS_Store' \
+    --exclude 'docs/preview/' --exclude 'docs/iteration-*/' \
+    --exclude 'docs/qa-*.md' --exclude 'docs/review-*.md' \
+    --exclude 'docs/security-scan-assessment-*.md' \
+    --exclude 'scripts/deploy/*.key' --exclude 'scripts/deploy/release-2026-*.sh' \
     -e "$RSYNC_SSH" \
     "$ROOT/" "${SERVER_USER}@${SERVER_HOST}:${APP_DIR}/"
   "${SSH_CMD[@]}" "test -f $APP_DIR/package.json && test -f $APP_DIR/server.js" \

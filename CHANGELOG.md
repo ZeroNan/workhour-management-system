@@ -71,7 +71,7 @@
 ### 安全 (Security)
 - 附件存于 `data/contracts/<contract_id>/<随机名>`，不在 `public/` 下，不能由 `express.static` 直接访问；下载必须经 Express 鉴权路由。
 - 上传权限先行（`requireAuth` → 有效权限位 → multer），发票附件/凭证需 UPLOAD + FINANCE；登录 / VIEW / 合同归属 / 软删四重校验缺一即 404，不泄露存在性。
-- 发版脚本 `release-contract.sh` 显式 `--exclude data/`；**通用 `scripts/deploy/deploy.sh` 的 `--delete` 未排除 `data/`，直接执行会删除服务器附件目录**，列为上线前置风险。
+- 发版脚本 `release-contract.sh` 显式 `--exclude data/`；通用 `scripts/deploy/deploy.sh` 已同步补齐 `--exclude 'data/'`（2026-12-16），`--delete` 不再删除服务器 `data/contracts/` 附件目录。
 
 ## [2.0.0] - 2026-09
 

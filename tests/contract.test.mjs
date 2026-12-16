@@ -1639,11 +1639,17 @@ test('QA-C26 静态独立核查：DDL 双份一致、挂载/脚本序、全局�
   }
   assert.match(await read('scripts/deploy/release-contract.sh'), /--exclude data\//);
   assert.match(await read('scripts/backup.sh'), /data\/contracts/);
-  // Q-06：deploy.sh 与回归用例未被本轮改动（deploy.sh 仅有他人未提交的 SERVER_HOST 一行）
-  const diff = execFileSync('git', ['diff', '--', 'scripts/deploy/deploy.sh'], { cwd: ROOT, encoding: 'utf8' });
-  const changed = diff.split('\n').filter(l => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
-  assert.equal(changed.length, 2, 'deploy.sh 仅一行改动');
-  assert.ok(changed.every(l => l.includes('SERVER_HOST')), 'deploy.sh 改动与合同模块无关');
+  // Q-06 后续（2026-12-16）：通用 deploy.sh 已补齐 --exclude 'data/'，避免 --delete 删服务器附件；
+  // 断言只依赖文件内容而非 git diff，使提交前后均稳定，且不硬编码服务器 IP。
+  const deploySh = await read('scripts/deploy/deploy.sh');
+  assert.match(deploySh, /rsync -avz --delete/, '通用发版仍使用 --delete');
+  assert.match(deploySh, /--exclude 'data\/'/, '通用发版必须排除 data/（防删附件）');
+  const execLines = deploySh.split('\n').filter(l => !/^\s*#/.test(l));
+  assert.ok(!execLines.some(l => l.includes('--delete-excluded')), '不得启用 --delete-excluded');
+  // 连接信息变量齐全即可，不依赖 SERVER_HOST 的具体值（模板占位符或本机实际配置都能通过）
+  for (const k of ['SERVER_USER', 'SERVER_HOST', 'SERVER_PORT', 'APP_DIR', 'APP_USER']) {
+    assert.match(deploySh, new RegExp('^' + k + '="[^"]+"', 'm'), '连接信息变量缺失或为空: ' + k);
+  }
   assert.equal(execFileSync('git', ['diff', '--', 'tests/regressions.test.mjs'],
     { cwd: ROOT, encoding: 'utf8' }).trim(), '', '回归用例文件零改动');
 });

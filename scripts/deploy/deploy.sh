@@ -30,11 +30,13 @@ if [[ ! -f "${LOCAL_DIR}/package.json" || ! -f "${LOCAL_DIR}/server.js" ]]; then
 fi
 echo "ℹ️  项目根目录（LOCAL_DIR）= ${LOCAL_DIR}"
 
-echo "==> [1/3] rsync 上传项目（排除 node_modules/.env/.git，保护服务器配置）"
+echo "==> [1/3] rsync 上传项目（排除 node_modules/.env/.git/data/，保护服务器配置与合同附件）"
 # 先确保远端目标目录存在，使 rsync 目标路径确定（避免部分环境 rsync 不自动建多级目录）
 ssh -p "${SERVER_PORT}" "${SERVER_USER}@${SERVER_HOST}" "mkdir -p ${APP_DIR}"
+# 关键：--exclude 同时生效于 --delete，故远端 data/（合同附件、备份）不会被本脚本删除或覆盖。
+# 切勿改成 --delete-excluded；合同模块上线后附件只存服务器本地 data/contracts/。
 rsync -avz --delete \
-  --exclude node_modules --exclude .env --exclude .git --exclude '*.log' \
+  --exclude node_modules --exclude .env --exclude .git --exclude '*.log' --exclude 'data/' \
   -e "ssh -p ${SERVER_PORT}" \
   "${LOCAL_DIR}/" "${SERVER_USER}@${SERVER_HOST}:${APP_DIR}/"
 
