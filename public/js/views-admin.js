@@ -1,6 +1,6 @@
 'use strict';
 /* 管理员：基础数据管理（部门/项目/人员）+ 全部工时 + 按项目统计 + Excel 导出（本地 vendor SheetJS，降级 CSV） */
-let baseTab = 'dept';  // dept | project | user | system
+let baseTab = 'dept';  // dept | project | user | system | contractPerm
 
 async function renderBase(main) {
   const tabs = [
@@ -8,6 +8,7 @@ async function renderBase(main) {
     { k:'project', label:'项目管理' },
     { k:'user',   label:'人员管理' },
     { k:'system', label:'系统设置' },
+    { k:'contractPerm', label:'合同权限' },
   ];
   main.innerHTML = `
     <div class="page-head"><h2>基础数据管理</h2></div>
@@ -21,6 +22,7 @@ async function renderBase(main) {
   else if (baseTab === 'project') await renderProjectTab(body);
   else if (baseTab === 'user') await renderUserTab(body);
   else if (baseTab === 'system') await renderSystemTab(body);
+  else if (baseTab === 'contractPerm') await renderContractPermTab(body);
 }
 
 /* ---------- 系统设置：审核通过后禁止继续填报（全局开关） ----------
@@ -628,4 +630,115 @@ function exportStats(sd, days, ym, workTypeLabel) {
   a.remove();
   URL.revokeObjectURL(a.href);
   toast(`SheetJS 不可用，已降级导出 CSV：${fname}.csv`, 'info');
+}
+
+/* ---------- 合同权限（基础数据管理第 5 个 tab） ----------
+ * 复用 renderSystemTab 的「零缓存实时读 + 即点即存 + PUT 成功后回读 +
+ * 失败回滚勾选 + 读失败禁用」模式；账号候选复用 GET /api/users，
+ * 生效值来自 GET /api/contracts/permissions（数组，含 effective 有效位）。 */
+const CP_BITS = [
+  { k:'canView',    label:'查看 VIEW' },
+  { k:'canEdit',    label:'编辑 EDIT' },
+  { k:'canUpload',  label:'上传 UPLOAD' },
+  { k:'canFinance', label:'财务 FINANCE' },
+];
+
+async function renderContractPermTab(body) {
+  body.innerHTML = `
+    <div class="card">
+      <h3 style="margin:0 0 10px;font-size:15px">合同权限（即点即存）</h3>
+      <div class="muted" style="line-height:1.9;margin-bottom:12px">
+        <div>admin 隐式全权，无需单独授权；EDIT / UPLOAD / FINANCE 自动隐含 VIEW（有效 VIEW 只在读取时计算，不落库）。</div>
+        <div>授权变更写操作日志，目标账号下一次请求即生效；权限位仅用于渲染，安全边界始终在服务端。</div>
+      </div>
+      <div class="hint" id="cp-msg" role="status">读取中…</div>
+      <div id="cp-table"></div>
+    </div>`;
+  const table = () => $('#cp-table');
+  const msg = () => $('#cp-msg');
+  let confirmed = new Map();   /* 服务端确认的原始四位，作为回滚基准 */
+
+  const bitsOf = p => ({
+    canView: Number(p && p.canView) || 0,
+    canEdit: Number(p && p.canEdit) || 0,
+    canUpload: Number(p && p.canUpload) || 0,
+    canFinance: Number(p && p.canFinance) || 0,
+  });
+  /* 唯一改写点：读回 / 乐观翻转后的回写 / 失败回滚共用。 */
+  const paint = () => {
+    $$('#cp-table input[data-bit]').forEach(cb => {
+      const b = confirmed.get(Number(cb.dataset.uid)) || {};
+      cb.checked = !!b[cb.dataset.bit];
+    });
+  };
+  const collect = uid => {
+    const out = {};
+    CP_BITS.forEach(b => {
+      const cb = document.querySelector(`#cp-table input[data-uid="${uid}"][data-bit="${b.k}"]`);
+      out[b.k] = cb && cb.checked ? 1 : 0;
+    });
+    return out;
+  };
+  const tableHTML = (users, permMap) => `
+    <div class="tbl-wrap"><table class="tbl perm-table">
+      <thead><tr><th class="left">账号</th><th>角色</th><th>部门</th>
+        ${CP_BITS.map(b => `<th>${esc(b.label)}</th>`).join('')}
+        <th>有效 VIEW</th><th>最近更新</th></tr></thead>
+      <tbody>${users.map(u => {
+        const p = permMap.get(Number(u.id)) || {};
+        const isAdmin = u.role === 'admin';
+        return `<tr>
+          <td class="left">${esc(u.name)}（${esc(u.username)}）${isAdmin ? ' <span class="muted">· admin 全权</span>' : ''}</td>
+          <td>${esc(ROLE_LABEL[u.role] || u.role)}</td>
+          <td>${esc(u.deptName || '—')}</td>
+          ${CP_BITS.map(b => `<td><input type="checkbox" data-uid="${Number(u.id)}" data-bit="${b.k}"
+            ${Number(p[b.k]) ? 'checked' : ''} ${isAdmin ? 'disabled' : ''}></td>`).join('')}
+          <td>${isAdmin ? '<span class="badge b-ok">全权</span>'
+            : (Number(p.effective && p.effective.view) ? '<span class="badge b-ok">有</span>' : '<span class="muted">无</span>')}</td>
+          <td>${esc(p.updatedAt || '—')}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>`;
+
+  let users = [];
+  try {
+    const [perms, candidates] = await Promise.all([
+      api.get('/api/contracts/permissions'), api.get('/api/users'),
+    ]);
+    users = Array.isArray(candidates) ? candidates : [];
+    const permMap = new Map();
+    (Array.isArray(perms) ? perms : []).forEach(p => permMap.set(Number(p.id), p));
+    confirmed = new Map(users.map(u => [Number(u.id), bitsOf(permMap.get(Number(u.id)))]));
+    table().innerHTML = users.length ? tableHTML(users, permMap) : '<div class="empty">暂无账号</div>';
+    msg().textContent = '';
+  } catch (e) {
+    msg().textContent = `无法读取合同权限（${(e && e.message) || '网络异常'}），请刷新页面重试。`;
+    table().innerHTML = '<div class="empty">读取失败，权限勾选已禁用</div>';
+    return;   /* 读失败：不绑定 change，不静默假定任何权限 */
+  }
+
+  table().addEventListener('change', async e => {
+    const cb = e.target.closest('input[data-bit]');
+    if (!cb) return;
+    const uid = Number(cb.dataset.uid);
+    const boxes = $$(`#cp-table input[data-uid="${uid}"]`);
+    const bits = collect(uid);
+    boxes.forEach(b => { b.disabled = true; });   /* 切换期间禁用，防连点 */
+    msg().textContent = '';
+    try {
+      await api.put(`/api/contracts/permissions/${uid}`, bits);
+      toast('合同权限已生效');
+      /* 成功后再实时读回写：以服务端生效值为准，而非客户端乐观值。 */
+      const fresh = await api.get('/api/contracts/permissions').catch(() => null);
+      if (Array.isArray(fresh)) fresh.forEach(p => confirmed.set(Number(p.id), bitsOf(p)));
+      else confirmed.set(uid, bits);
+      paint();
+    } catch (e2) {
+      toast((e2 && e2.message) || '授权失败', 'error');
+      paint();            /* 回滚勾选到上一次服务端确认值 */
+      msg().textContent = '授权未保存，已恢复为上一次生效值，请重试。';
+    } finally {
+      boxes.forEach(b => { b.disabled = false; });
+    }
+  });
 }

@@ -14,6 +14,7 @@ import auditRoutes from './src/routes/audit.js';
 import statsRoutes from './src/routes/stats.js';
 import reportRoutes from './src/routes/reports.js';
 import integrationRoutes from './src/routes/integration.js';
+import contractRoutes from './src/routes/contracts.js';
 import db from './src/db.js';
 import { seedIfEmpty } from './src/seed.js';
 
@@ -34,6 +35,7 @@ app.use('/api/audit', auditRoutes);
 app.use('/api/stats', statsRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/integrations', integrationRoutes);
+app.use('/api/contracts', contractRoutes); // 合同模块：必须在 /api 404 兜底与 express.static 之前
 
 // 404 兜底（API）
 app.use('/api', notFoundHandler);

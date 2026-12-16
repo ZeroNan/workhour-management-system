@@ -2,8 +2,31 @@
 /* 入口：state、render、导航、登录页、首登强制改密、退出 */
 /* 依赖（普通 script 顺序加载，全局命名空间）：util.js / ui.js / api.js / views-*.js */
 
+/* 合同权限位：零缓存由服务端判定，前端仅用于菜单/按钮渲染；会话失效即清空 */
+state.contractPerm = null;
+state.contractPermIsAdmin = false;
+
+/* 登录后 fire-and-forget 拉取有效权限位：吞异常、不阻塞首屏；仅菜单显隐变化时重绘 */
+async function loadContractPerm() {
+  try {
+    const r = await api.get('/api/contracts/permissions/me');
+    state.contractPerm = r && r.perms
+      ? { view: r.perms.view || 0, edit: r.perms.edit || 0, upload: r.perms.upload || 0, finance: r.perms.finance || 0 }
+      : { view: 0, edit: 0, upload: 0, finance: 0 };
+    state.contractPermIsAdmin = !!(r && r.isAdmin);
+  } catch (e) {
+    state.contractPerm = { view: 0, edit: 0, upload: 0, finance: 0 };
+    state.contractPermIsAdmin = false;
+  }
+  const wants = !!(state.contractPerm && state.contractPerm.view);
+  const has = !!document.querySelector('.nav-item[data-view="contract"]');
+  if (state.user && wants !== has) render();
+}
+
 _onSessionExpired = () => {
   clearWorkTypeCache();   // 会话失效即清字典缓存，避免跨账号复用
+  state.contractPerm = null;
+  state.contractPermIsAdmin = false;
   toast('登录已过期，请重新登录', 'info');
   try { sessionStorage.setItem('wtms_last_view', state.view); } catch (e) {}
   state.user = null;
@@ -22,13 +45,15 @@ const NAV = [
   { view:'astats',  label:'工时统计',     roles:['admin'] },
   { view:'base',    label:'基础数据管理', roles:['admin'] },
   { view:'integration', label:'集成管理', roles:['admin'] },
+  { view:'contract',    label:'合同管理', roles:['admin', 'pm', 'dev'], perm:'VIEW' },
 ];
 
 function render() {
   const app = $('#app');
   if (!state.user) { app.innerHTML = loginHTML(); bindLogin(); return; }
   const me = state.user;
-  const items = NAV.filter(n => n.roles.includes(me.role));
+  const items = NAV.filter(n => n.roles.includes(me.role)
+    && (!n.perm || !!(state.contractPerm && state.contractPerm.view)));
   app.innerHTML = `
     <header class="topbar">
       <div class="brand">研发团队工时管理系统</div>
@@ -68,6 +93,7 @@ async function renderView() {
       case 'astats':  await renderAStats(main);  break;
       case 'base':    await renderBase(main);    break;
       case 'integration': await renderIntegration(main); break;
+      case 'contract':    await renderContract(main);     break;
       default:        main.innerHTML = empty('未知页面');
     }
   } catch (e) {
@@ -82,6 +108,8 @@ async function logout() {
   closeModal();
   clearWorkTypeCache();   // 登出即清字典缓存
   try { await api.post('/api/auth/logout'); } catch (e) { /* 会话可能已过期 */ }
+  state.contractPerm = null;
+  state.contractPermIsAdmin = false;
   state.user = null;
   toast('已退出登录', 'info');
   render();
@@ -158,6 +186,7 @@ async function afterLogin(user) {
     if (last && NAV.some(n => n.view === last && n.roles.includes(user.role))) state.view = last;
   } catch (e) { /* 回跳失败则用默认视图 */ }
   loadWorkTypes();   // fire-and-forget 预取字典（吞异常，不 await、不阻塞首屏）
+  loadContractPerm(); // fire-and-forget 预取合同权限位（吞异常，不阻塞首屏）
   toast(`欢迎，${user.name}`);
   render();
   if (user.mustChangePassword) {
@@ -211,8 +240,8 @@ function openChangePassword(force = false) {
   } catch (e) {
     state.user = null; // 未登录 / 会话过期 → 登录页
   }
-  // 会话恢复成功后 fire-and-forget 预取字典（不 await）；未登录时不发请求，避免多一次 401 噪音
-  if (state.user) loadWorkTypes();
+  // 会话恢复成功后 fire-and-forget 预取字典与合同权限位（不 await）；未登录时不发请求，避免多一次 401 噪音
+  if (state.user) { loadWorkTypes(); loadContractPerm(); }
   render();
   setInterval(async () => {   // 每小时静默刷新 today（跨天校正）
     if (!state.user) return;
@@ -220,6 +249,7 @@ function openChangePassword(force = false) {
       const me = await api.get('/api/auth/me');
       state.today = me.today;
       state.user = me.user;
+      loadContractPerm(); // 每小时 today 刷新时同步刷新权限位（授权变更实时生效）
     } catch (e) { /* 401 已由 api.js 拦截 */ }
   }, 60 * 60 * 1000);
 })();

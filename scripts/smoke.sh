@@ -138,6 +138,25 @@ expect "admin 代审 PM 本人记录" 200 "$(echo "$R" | tail -1)"
 R=$(J -b "$TMP/admin.jar" "$BASE/api/stats/project?projectId=1&month=$(date +%Y-%m)&scope=all")
 expect "统计矩阵接口" 200 "$(echo "$R" | tail -1)"
 
+# ---------- 合同模块接口冒烟（增量追加，沿用现有 expect 风格） ----------
+# 未登录下载附件：必须 401（附件不能由 express.static 提供）
+R=$(J "$BASE/api/contracts/1/attachments/1")
+expect "合同附件未登录下载 401" 401 "$(echo "$R" | tail -1)"
+# 列表服务端分页：admin 隐式全权
+R=$(J -b "$TMP/admin.jar" "$BASE/api/contracts?page=1&pageSize=20")
+expect "合同列表分页 200" 200 "$(echo "$R" | tail -1)" \
+  "$(echo "$R" | head -1 | "$NODE" -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);process.stdout.write(String((j.page===1&&j.pageSize===20&&Array.isArray(j.items)&&typeof j.total==='number')?1:0))}catch(e){process.stdout.write('0')}})")"
+# 权限位读取（登录即可，零缓存）
+R=$(J -b "$TMP/dev1.jar" "$BASE/api/contracts/permissions/me")
+expect "合同权限位读取 200" 200 "$(echo "$R" | tail -1)" \
+  "$(echo "$R" | head -1 | "$NODE" -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s);process.stdout.write(String(j.perms&&typeof j.perms.view==='number'&&typeof j.isAdmin==='boolean'?1:0))}catch(e){process.stdout.write('0')}})")"
+# 未授权账号（contract_permissions 无行 = 全 0）写接口必须 403
+R=$(J -b "$TMP/dev1.jar" -X POST "$BASE/api/contracts" -H 'Content-Type: application/json' -d '{"name":"smoke"}')
+expect "无 EDIT 权限新建合同 403" 403 "$(echo "$R" | tail -1)"
+# 未授权账号读列表也必须 403（隐含 VIEW 只在有效权限计算时生效）
+R=$(J -b "$TMP/dev1.jar" "$BASE/api/contracts")
+expect "无 VIEW 权限读合同列表 403" 403 "$(echo "$R" | tail -1)"
+
 # ---------- 会话与安全 ----------
 R=$(J "$BASE/api/timesheets")
 expect "未登录 401" 401 "$(echo "$R" | tail -1)"

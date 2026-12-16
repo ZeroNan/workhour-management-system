@@ -35,4 +35,14 @@ ls -1 "$BACKUP_DIR"/wtms_*.sql.gz 2>/dev/null | sort | head -n -"$KEEP" | while 
   echo "[backup] 已清理过期备份：$f"
 done
 
-echo "[backup] 备份完成：$DEST（保留最近 $KEEP 份）"
+# 合同附件目录纳入备份：含软删除文件，保证审计完整（不在 public/ 下，不会被静态托管）
+# 沿用现有时间戳与轮转风格，附件归档独立成包、独立按文件名时间戳排序保留最近 $KEEP 份。
+ATT_DIR="$PROJECT_DIR/data/contracts"
+ATT_DEST="$BACKUP_DIR/wtms_contracts_${STAMP}.tar.gz"
+mkdir -p "$ATT_DIR"
+tar czf "$ATT_DEST" -C "$PROJECT_DIR/data" contracts
+ls -1 "$BACKUP_DIR"/wtms_contracts_*.tar.gz 2>/dev/null | sort | head -n -"$KEEP" | while read -r f; do
+  rm -f "$f"
+done
+
+echo "[backup] 备份完成：$DEST + $ATT_DEST（各保留最近 $KEEP 份）"

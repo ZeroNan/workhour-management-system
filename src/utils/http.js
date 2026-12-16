@@ -30,6 +30,10 @@ export const ERR = {
   PROJECT_NOT_FOUND: { status: 422, code: 'PROJECT_NOT_FOUND' },
   INVALID_RECORD: { status: 422, code: 'INVALID_RECORD' },
   PAYLOAD_TOO_LARGE: { status: 413, code: 'PAYLOAD_TOO_LARGE' },
+  // ---- 合同管理模块专用（T01 追加；既有码语义不变） ----
+  DUPLICATE_CONTRACT_NO: { status: 400, code: 'DUPLICATE_CONTRACT_NO' },
+  INVALID_ATTACHMENT: { status: 400, code: 'INVALID_ATTACHMENT' },
+  FILE_TOO_LARGE: { status: 413, code: 'FILE_TOO_LARGE' },
   INTERNAL: { status: 500, code: 'INTERNAL' },
 };
 

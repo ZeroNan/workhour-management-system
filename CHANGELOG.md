@@ -48,6 +48,31 @@
 - 变更类接口（新增/修改/提交/撤回/通过/退回）响应统一 camelCase，不再泄漏 `user_id` / `dept_id` / `owner_id` 等内部字段。
 - 月度视图：整日已通过的日期，空单元格同样置为只读，与"界面即约束"一致（此前保存时才报 409）。
 
+## [2.1.0] - 2026-12-16
+
+> 合同管理模块（增量迭代，零回归）。**上线前置**：存量库先执行 `scripts/migrate-contract.sql`（幂等、只建表不迁移文件）；全新部署使用已同步 6 张表 DDL 的 `scripts/init.sql`。发版请使用 `scripts/deploy/release-contract.sh`（rsync 显式 `--exclude data/`）；上线后由 admin 在「基础数据管理 → 合同权限」完成授权再冒烟。
+
+### 新增 (Added)
+- 6 张新表：`contract_permissions` / `contracts` / `contract_invoices` / `contract_payments` / `contract_attachments` / `contract_audit_log`；不改任何现有表与现有接口行为。
+- 账号级授权：admin 隐式全权；`can_view / can_edit / can_upload / can_finance` 四开关零缓存实时读，EDIT/UPLOAD/FINANCE 自动隐含 VIEW（不落库）；授权变更写 `permission.grant` 日志含前后权限位；基础数据管理新增第 5 个「合同权限」tab（即点即存 + 成功回读 + 失败回滚）。
+- 合同台账：主数据 CRUD、`version` 乐观锁（`expectedVersion` 随 GET 返回，命中 0 行 409 `STATE_CONFLICT`）、编号可空且填写时唯一、日期严格日历日且不晚于服务端今天、金额 `DECIMAL(14,2)` > 0 且最多两位。
+- 服务端分页列表（默认 1/20、上限 100、`total` 为筛选全量、稳定排序）、唯一筛选构造器（小驼峰白名单）、SQL 侧聚合的已开票/已收付汇总列与附件数；`GET /export` 按当前筛选全量导出，前端 SheetJS 生成 xlsx、缺失降级 CSV+BOM，>5000 行给性能提示。
+- 三类合同附件 + 发票附件 + 收付款凭证：`multer` diskStorage 临时区、20MB/20 文件/200MB 技术层防滥用上限、危险扩展名+MIME 黑名单、随机存储名与服务端 `rel_path`、sha256、补偿式一致性（失败无孤儿）、鉴权下载四重校验、RFC 5987 文件名与 `nosniff`、PDF `inline` 预览 / `?download=1` 强制下载、软删除且文件仍留在磁盘与备份。
+- 多次开票 / 收付款记录：开票日期为日期控件且不强制发票 PDF；收付款公文编号手填、单位可选该合同甲方/乙方或手填且默认不预填、方向可空、收付款日期参与排序、记账标记记录操作人/时间且允许改回；记录删除事务内联动附件软删除并留痕。
+- 操作日志：统一 `<target>.<verb>` 动作字典；`GET /:id/audit-log` 归 VIEW、支持分页；详情第 5 个 tab 查看。
+- 新增错误码 `DUPLICATE_CONTRACT_NO`(400) / `INVALID_ATTACHMENT`(400) / `FILE_TOO_LARGE`(413)；新增依赖 `multer`；`data/contracts/` 纳入 `scripts/backup.sh` 备份包（含软删文件，独立轮转）。
+- 前端新增「合同管理」菜单（按 `state.contractPerm.view` 显隐）、`views-contract.js`（筛选/分页/导出/五 tab/汇总卡/表单与上传弹窗/日志分页）；`api.js` 仅追加 `upload` / `download` / URL helper，`request()` 与 401 拦截不变。
+- 冒烟脚本追加 5 项合同接口检查：未登录下载 401、列表分页、权限位读取、无 EDIT 写 403、无 VIEW 读 403。
+
+### 变更 (Changed)
+- 汇总与差额一律 SQL 侧聚合；超额仅提示、不拦截保存。
+- 收付款 `doc_no` / `payee_party` 在冻结 DDL 中为 `NOT NULL`，空串 `''` 统一表示「未填」：前端表单、列表、导出、日志、筛选均按空值处理，不触发必填报错、不显示 `undefined`。
+
+### 安全 (Security)
+- 附件存于 `data/contracts/<contract_id>/<随机名>`，不在 `public/` 下，不能由 `express.static` 直接访问；下载必须经 Express 鉴权路由。
+- 上传权限先行（`requireAuth` → 有效权限位 → multer），发票附件/凭证需 UPLOAD + FINANCE；登录 / VIEW / 合同归属 / 软删四重校验缺一即 404，不泄露存在性。
+- 发版脚本 `release-contract.sh` 显式 `--exclude data/`；**通用 `scripts/deploy/deploy.sh` 的 `--delete` 未排除 `data/`，直接执行会删除服务器附件目录**，列为上线前置风险。
+
 ## [2.0.0] - 2026-09
 
 ### 新增 (Added)
